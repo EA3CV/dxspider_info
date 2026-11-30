@@ -12,21 +12,21 @@
 # manager. 
 #
 # Run as root; DXSpider itself runs under its configured account.
+# The optional native C client is not built or managed by this program.
 #
 # Usage (from a directory outside the DXSpider installation):
-#   perl dxspider-manager.pl            # Interactive production operations as root
-#   perl dxspider-manager.pl --preview  # Preview / preparation only
-#   perl dxspider-manager.pl --live     # Explicit production mode (compatibility)
-#   perl dxspider-manager.pl --help     # Command-line help
+#   perl dxspider-manager.pl          # Interactive production operations as root
+#   perl dxspider-manager.pl --preview # Preview / preparation only
+#   perl dxspider-manager.pl --live   # Explicit production mode (compatibility)
+#   perl dxspider-manager.pl --help   # Command-line help
 #
 # Live operations require an interactive terminal and explicit confirmation.
 # State and logs: /var/lib/dxs-manager/ (existing protected /var/log/dxs-manager/ retained).
 # Optional: --startup-timeout=N (seconds per readiness phase; default 120).
 #
 # DXSpider (C) Dirk Koopman G1TLH.
-# DXSpider Manager: Kin EA3CV - version 1.6 - 2026-11-26.
+# Kin EA3CV - version 2.0-rc16 - 2026-11-29.
 #
-
 
 use 5.016001;
 use strict;
@@ -47,7 +47,7 @@ use POSIX qw(WNOHANG setsid);
 use Time::HiRes qw(sleep clock_gettime CLOCK_MONOTONIC alarm);
 use Errno qw(ENOENT);
 
-use constant VERSION => '1.6';
+use constant VERSION => '2.0-rc16';
 
 my $live_requested = 0;
 my $preview_requested = 0;
@@ -64,7 +64,8 @@ our $base = "";
 my $check_remote = 0;
 my $startup_timeout = 120;
 our $readiness_deadline;
-my ($manual_launch_dir, $spider_port, $web_port, $admin_port) = ('', 0, 0, 0);
+our $manual_launch_dir = '';
+my ($spider_port, $web_port, $admin_port) = (0, 0, 0);
 my ($mode, $installation, $branch, $backup, $allow_dirty, $fault, $role, $token, $reserve, $help,
     $probe_config) = ('interactive', '/spider', 'mojo', 0, 0, '', '', '', 0, 0, '');
 my @scan_roots;
@@ -98,6 +99,8 @@ my $json = JSON::PP->new->canonical->ascii;
 my ($root, $work, $lock, $j, $fixture, $owner, $group);
 my $systemd_fixture;
 our $approved_services;
+our $approved_probes;
+our $transaction_error;
 my $home_fs = 0; # owner-only filesystem worker for a user-owned parent
 my $home_anchor;
 my $fs_child = 0;
@@ -261,7 +264,7 @@ sub find_tool {
 }
 
 sub tools_check {
-    for my $t (qw(git cp tar rsync df sync timeout stat)) {
+    for my $t (qw(git cp tar rsync df sync timeout stat rm)) {
         fail("missing tool $t") unless find_tool($t)
     }
     my $v = capture('rsync', '--version');
@@ -563,8 +566,8 @@ sub identity_unit {
 }
 
 sub installation_identity {
-    my ($path) = @_;
-    my ($inventory, $blocks) = service_inventory();
+    my ($path, $inventory, $blocks) = @_;
+    ($inventory, $blocks) = service_inventory() unless $inventory;
     my $unit = $inventory->{spider};
     my %processes;
     if ($unit->{confirmed}) {
@@ -586,22 +589,17 @@ sub installation_identity {
     my $target = $process // $service // $file;
     my @account = $target ? getpwuid($target->[0]) : ();
     my $home = @account ? identity_stat($account[7], 1) : undef;
-    my @errors = @$blocks;
+    my @errors;
     push @errors, 'Multiple DXSpider processes detected' if @p > 1;
-    push @errors, 'Manual DXSpider candidate has an unsafe or non-quiescent systemd companion'
-        if $manual && !manual_companion_safe($unit);
     push @errors, 'Active service identity is not verified'
         if ($unit->{associated}//0) && ($unit->{ActiveState}//'') eq 'active' && !$unit->{confirmed};
     push @errors, 'Configured service account could not be resolved'
-        if ($unit->{associated}//0) && ($unit->{LoadState}//'') eq 'loaded' && !$service;
-    if (($unit->{associated}//0) && ($unit->{LoadState}//'') eq 'loaded') {
-        my $problem = unit_definition_error($unit, 'spider');
-        push @errors, "Service control: $problem" if length $problem;
-    }
+        if ($unit->{associated}//0) && ($unit->{ActiveState}//'') eq 'active' && !$service;
     push @errors, 'Installation account could not be resolved' unless $target && @account
         && defined(getgrgid($target->[1]));
     # Do not switch runtime identity or the recovery account behind the user's back.
     for my $item (['Process', $process], ['Service', $service]) {
+        next if $manual && $item->[0] eq 'Service' && unit_stopped($unit);
         push @errors, "$item->[0] differs from proposed account; resolve identity before update"
             if $target && $item->[1] && join(':', @{$item->[1]}) ne join(':', @$target);
     }
@@ -965,6 +963,7 @@ sub capacity {
     my $p = inventory_sizes($restoring?"$work/candidate":$root, $strict, 1, @persistent);
     if ($restoring) { $p->{bytes} = 0; $p->{inodes} = 0; } # already copied historical data
     my ($gb, $gn, $bb, $bn) = (0, 0, 0, 0);
+    my ($backup_upper,$backup_deferred,$backup_measured)=(0,0,0);
     if ($download) {
         my $g = inventory_sizes($root, $strict, 0, nonpersistent_parts($root));
         # Before download only: existing code and Git, not runtime data. Factor
@@ -972,8 +971,29 @@ sub capacity {
         ($gb, $gn) = (max_of(32*1048576, 2*$g->{bytes}), max_of(256, 2*$g->{inodes}));
     }
     if ($backup) {
+        sysop_backup_base() unless $fixture;
         my $b = backup_sizes($root, $strict);
         ($bb, $bn) = @$b{qw(bytes inodes)};
+        unless($fixture) {
+            zip_require(); $bn=2; $backup_upper=$bb;
+            my ($free,$free_n)=available_capacity();
+            my $upper_total=$gb+$p->{bytes}+max_of($p->{sqlite_bytes},$bb);
+            my $upper_i=$gn+$p->{inodes}+max_of($p->{sqlite_inodes},$bn);
+            my ($um,$un)=capacity_margin($upper_total,$upper_i);
+            if($free<$upper_total+$um || $free_n<$upper_i+$un) {
+                if($strict) {
+                    my $z=zip_measure_source($root); $bb=zip_compressed_budget($z->{compressed});
+                    $backup_measured=1;
+                    print "CAPACITY compressed backup measured: $bb bytes including format allowance\n";
+                } else {
+                    # Only preparation is authorized by this estimate. Exact
+                    # compressed bytes are checked after writers stop, before
+                    # activation and before publishing a ZIP.
+                    $bb=1048576; $backup_deferred=1;
+                    print "CAPACITY backup compressed size deferred to quiescence\n";
+                }
+            }
+        }
     }
     # Scratch copies are checked and removed one by one BEFORE optional backup.
     # Peak extra space is the maximum of those phases, not their sum.
@@ -989,8 +1009,8 @@ sub capacity {
         inject('space')
     }
     return($need, $in, {git => $gb, persist => $p->{bytes}, sqlite => $p->{sqlite_bytes},
-        backup => $bb,
-        margin => $margin});
+        backup => $bb, backup_upper=>$backup_upper, backup_deferred=>$backup_deferred,
+        backup_measured=>$backup_measured, margin => $margin});
 }
 
 # ==========================================================================
@@ -1214,7 +1234,7 @@ sub version_tag_refs {
 }
 
 sub import_version_tags {
-    my ($r, $url) = @_;
+    my ($r, $url, $advisory) = @_;
     return undef unless needs_version_tags($r);
     my ($refs, $peeled) = version_tag_refs($url);
     my (@fetch, @excluded);
@@ -1263,7 +1283,7 @@ sub import_version_tags {
         fail('excluded malformed tag could affect DXSpider build; refusing inferred version')
             unless $d =~ /\A\d+\z/ && $d>$distance;
     }
-    $j->{git_version_remote_sha} = sha256_hex($json->encode([$refs, $peeled])) if ref($j) eq 'HASH';
+    $j->{git_version_remote_sha} = sha256_hex($json->encode([$refs, $peeled])) if !$advisory && ref($j) eq 'HASH';
     print "GIT VERSION PASS $v->{describe}; ", scalar(@fetch), " annotated tags imported\n";
     return $v;
 }
@@ -1307,13 +1327,24 @@ sub local_changes {
     return @out?join("\0", @out)."\0":'';
 }
 
+sub installed_git_changes {
+    my ($tree) = @_;
+    my $changes = eval { local_changes($tree) };
+    if (!defined($changes) || $@) {
+        print "WARNING: installed Git status unavailable; save required local files before commit.\n";
+        return 'UNREADABLE_GIT';
+    }
+    return $changes;
+}
+
 sub local_fingerprint {
     if ($home_fs && !$fs_child) {
         my @args = @_;
         return owner_file_call(sub {local_fingerprint(@args)});
     }
     my ($r, $dirty) = @_;
-    my $head = $dirty eq 'NO_GIT'?'NO_GIT':git_value($r, 'rev-parse', 'HEAD');
+    my $head = $dirty =~ /\A(?:NO_GIT|UNREADABLE_GIT)\z/ ? $dirty :
+        eval { git_value($r, 'rev-parse', 'HEAD') } // 'UNREADABLE_GIT';
     # A porcelain status alone cannot detect a second edit to the same file.
     # Hash the actual nonpersistent tree, not just the list of paths, when dirty.
     my $content = '';
@@ -1431,7 +1462,6 @@ sub stage_git {
                 $j->{git_version_metadata} = $version_meta;
             }
             clean_git($dest, $head, $branch, $url) if $repair || $version_meta;
-            fail('remote changed') unless same(remote_head($url, $branch), $head);
             fail('missing required code') unless -f "$dest/perl/cluster.pl" && !-l "$dest/perl"
                 && !-l "$dest/perl/cluster.pl" && -d "$dest/data" && !-l "$dest/data"
                 && length(capture(git($dest, 'ls-files', '-z', '--', 'data')));
@@ -1471,8 +1501,9 @@ sub manifest {
     my $normalized = (@parts && $parts[0] eq ':normalized-owners') ? shift(@parts) : 0;
     my $mode_neutral = (@parts && $parts[0] eq ':normalized-mode') ? shift(@parts) : 0;
     my @ownership = $normalized ? ("--owner=$owner", "--group=$group") : ();
-    push @ownership, '--mode=0000' if $mode_neutral;
+    push @ownership, '--mode=a=,ug-s,o-t' if $mode_neutral;
     my $filtered = (@parts && $parts[0] eq ':backup')?shift(@parts):0;
+    my $without_dxvars = (@parts && $parts[0] eq ':without-dxvars')?shift(@parts):0;
     my $prune = $filtered?backup_prune($r):undef;
     my %links;
     my $dev = (stat($r))[0];
@@ -1495,6 +1526,7 @@ sub manifest {
         }
     }
     my @filters = $filtered?('--anchored', map {"--exclude=./$_/*"} @backup_empty):();
+    push @filters, '--anchored', '--exclude=local/DXVars.pm' if $without_dxvars;
     my @c = ('tar', '--format=pax', '--sort=name', '--numeric-owner', '--acls', '--xattrs',
         '--xattrs-include=*', '--selinux', @ownership,
         '--pax-option=exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime', @filters, '-C', $r,
@@ -1505,6 +1537,507 @@ sub manifest {
     $d->addfile($h);
     close $h or fail('tar manifest failed');
     return $d->hexdigest;
+}
+
+# The user-owned wrapper keeps the exact backup tree private without changing
+# its metadata. Only a protected journal can register a restore point.
+sub sysop_backup_base {
+    my @pw = getpwuid($owner);
+    fail('backup requires a known installation account') unless @pw;
+    return validate_backup_home($pw[7]);
+}
+
+sub validate_backup_home {
+    my ($home) = @_;
+    fail('unsafe backup HOME') unless defined($home) && $home =~ m{^/} && $home ne '/'
+        && (realpath($home)//'') eq $home && (stat($home))[4] == $owner;
+    my $base = "$home/backups";
+    fail('backup destination overlaps installation') if under($base,$root) || under($root,$base);
+    my $check = exists_path($base)?$base:$home;
+    fail('backup HOME must be on the installation filesystem') unless (stat($check))[0] == (stat($root))[0];
+    if (exists_path($base)) {
+        my @st = lstat($base);
+        fail('unsafe backup directory (requires owner, group and mode 0700)')
+            unless @st && S_ISDIR($st[2]) && $st[4] == $owner && $st[5] == $group
+                && ($st[2]&0777) == 0700 && (realpath($base)//'') eq $base;
+        no_mounts($base);
+    }
+    return $base;
+}
+
+sub external_backup_copy {
+    my ($base,$name) = @_;
+    return owner_file_call(sub {
+        fail('backup base changed') unless sysop_backup_base() eq $base;
+        unless (exists_path($base)) {
+            mkdir($base,0700) or fail("mkdir $base: $!");
+            chown($owner,$group,$base) == 1 or fail('backup base ownership') if $> == 0;
+            chmod(0700,$base) or fail('backup base mode');
+            sync_dir(dirname($base));
+        }
+        fail('backup base changed') unless sysop_backup_base() eq $base;
+        my $stage = "$base/.$name.partial";
+        my $dest = "$base/$name";
+        fail('backup destination already exists') if exists_path($stage) || exists_path($dest);
+        mkdir($stage,0700) or fail('backup staging mkdir');
+        chown($owner,$group,$stage) == 1 or fail('backup staging ownership') if $> == 0;
+        chmod(0700,$stage) or fail('backup staging mode');
+        my $sha = copy_backup($root,"$stage/spider");
+        sync_tree($stage);
+        move_tree($stage,$dest);
+        return $sha;
+    },1);
+}
+
+# Autonomous ZIP format: manifest.json + one compressed POSIX PAX tree stream.
+# No intermediate tree or uncompressed archive is written during backup.
+sub zip_require {
+    my ($manifest_only)=@_;
+    require IO::Compress::Zip;
+    require IO::Uncompress::Unzip;
+    require Compress::Raw::Zlib;
+    fail('missing tool unzip (required for independent ZIP verification)') unless $manifest_only || find_tool('unzip');
+    return 1;
+}
+
+sub backup_zip_name {
+    my ($v) = @_;
+    my $b = ($v->{branch}//'') =~ /\A(?:mojo|test)\z/ ? $v->{branch} : 'unknown';
+    my ($d) = ($v->{describe}//'') =~ /\A(\d+(?:\.\d+)*-\d+)-g[0-9a-f]+\z/;
+    return 'spider-'.$b.'-'.($d//'unknown').'-'.POSIX::strftime('%Y%m%d-%H%M%S',gmtime(time))
+        .'-'.substr(random_token(),0,12).'.zip';
+}
+sub manager_zip_name {
+    return defined($_[0]) && $_[0] =~ /\Aspider-(?:mojo|test|unknown)-(?:\d+(?:\.\d+)*-\d+|unknown)-\d{8}-\d{6}-[0-9a-f]{12}\.zip\z/;
+}
+sub zip_tar_command {
+    my ($r, $portable) = @_;
+    return ('tar','--format=pax','--sort=name','--numeric-owner','--acls','--xattrs',
+        '--xattrs-include=*','--selinux',($portable?('--owner=0','--group=0'):()),
+        '--pax-option=exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime',
+        '--anchored',map({"--exclude=./$_/*"} @backup_empty),'-C',$r,'-cf','-','--','.');
+}
+sub zip_source_stream {
+    my ($r,$portable,$sink) = @_;
+    open my $h,'-|',zip_tar_command($r,$portable) or fail('backup tar pipe');
+    binmode $h;
+    my $sha=Digest::SHA->new(256); my $bytes=0;
+    my $ok=eval {
+        while (1) {
+            my $n=read($h,my $buf,65536);
+            fail('backup tar read') unless defined $n;
+            last unless $n;
+            $bytes+=$n; $sha->add($buf); $sink->($buf) if $sink;
+        }
+        1;
+    };
+    my $e=$@; my $closed=close $h;
+    die $e unless $ok;
+    fail('backup tar failed or source changed') unless $closed;
+    return {sha=>$sha->hexdigest,bytes=>$bytes};
+}
+
+# Measure the actual deflated stream without writing any bytes to disk. The
+# ZIP headers/manifest receive a separate conservative allowance. The source
+# is measured only after writer quiescence and checked again while archiving.
+sub zip_measure_source {
+    my ($r)=@_;
+    my ($def,$status)=Compress::Raw::Zlib::Deflate->new(
+        -WindowBits=>-Compress::Raw::Zlib::MAX_WBITS(),-Level=>6,-AppendOutput=>0);
+    fail('cannot initialize ZIP size measurement') unless $def && $status==Compress::Raw::Zlib::Z_OK();
+    my $compressed=0;
+    my $raw=zip_source_stream($r,0,sub {
+        my $output='';
+        fail('ZIP compression measurement failed') unless $def->deflate($_[0],$output)==Compress::Raw::Zlib::Z_OK();
+        $compressed+=length($output);
+    });
+    my $last='';
+    fail('ZIP compression flush failed') unless $def->flush($last)==Compress::Raw::Zlib::Z_OK();
+    $compressed+=length($last);
+    $raw->{compressed}=$compressed;
+    return $raw;
+}
+sub zip_compressed_budget {
+    my ($compressed)=@_;
+    return $compressed+1048576+int($compressed/100);
+}
+sub zip_manifest_valid {
+    my ($m)=@_;
+    fail('unsupported ZIP backup manifest') unless ref($m) eq 'HASH'
+        && ($m->{format}//'') eq 'DXSpider Manager ZIP/PAX' && ($m->{schema}//0)==1;
+    for my $k (qw(created tar_bytes source_uid source_gid)) {
+        fail("invalid ZIP manifest $k") unless defined($m->{$k}) && !ref($m->{$k})
+            && $m->{$k} =~ /\A\d+\z/ && $m->{$k}<=9007199254740991;
+    }
+    fail('invalid ZIP tar length') unless $m->{tar_bytes}>=1024 && $m->{tar_bytes}%512==0;
+    fail('invalid ZIP creation time') unless $m->{created}>0 && $m->{created}<=time+86400;
+    for my $k (qw(payload_sha portable_sha)) {
+        fail("invalid ZIP manifest $k") unless ($m->{$k}//'') =~ /\A[0-9a-f]{64}\z/;
+    }
+    my $v=$m->{revision};
+    fail('invalid ZIP revision metadata') unless ref($v) eq 'HASH'
+        && ($v->{branch}//'') =~ /\A(?:mojo|test|unknown|detached)\z/
+        && ($v->{head}//'') =~ /\A(?:[0-9a-f]{40,64}|unknown)\z/
+        && ($v->{describe}//'') =~ /\A(?:\d+(?:\.\d+)*-\d+-g[0-9a-f]+|unavailable)\z/;
+    fail('invalid ZIP exclusions') unless ref($m->{excluded_contents}) eq 'ARRAY'
+        && $json->encode($m->{excluded_contents}) eq $json->encode(\@backup_empty);
+    return $m;
+}
+sub zip_revision {
+    my ($r)=@_; my $v=ui_revision($r);
+    return {branch=>($v->{branch}//'') =~ /\A(?:mojo|test|detached)\z/ ? $v->{branch}:'unknown',
+        head=>($v->{head}//'') =~ /\A[0-9a-f]{40,64}\z/ ? $v->{head}:'unknown',
+        describe=>($v->{describe}//'') =~ /\A\d+(?:\.\d+)*-\d+-g[0-9a-f]+\z/ ? $v->{describe}:'unavailable'};
+}
+sub zip_open_archive {
+    my ($p)=@_;
+    zip_require(1); path_check($p);
+    fail('unsafe ZIP path') unless $p =~ /\.zip(?:\.partial)?\z/ && $p !~ /[\*?\[\]]/
+        && (realpath($p)//'') eq $p;
+    sysopen my $h,$p,O_RDONLY|O_NOFOLLOW|O_NONBLOCK or fail("open ZIP: $!");
+    my @s=stat($h); my @l=lstat($p);
+    fail('unsafe ZIP file') unless @s && @l && S_ISREG($s[2]) && $s[3]==1
+        && !($s[2]&0022) && $s[0]==$l[0] && $s[1]==$l[1]
+        && $s[7]>0 && ($s[4]==$> || $s[4]==0);
+    binmode $h;
+    my $u=IO::Uncompress::Unzip->new($h,Strict=>1,Transparent=>0,AutoClose=>0);
+    unless($u) {no warnings 'once'; fail('invalid ZIP: '.$IO::Uncompress::Unzip::UnzipError);}
+    fail('ZIP first member must be manifest.json') unless ($u->getHeaderInfo->{Name}//'') eq 'manifest.json';
+    my $raw='';
+    while (1) {
+        my $n=$u->read(my $buf,16384);
+        fail('ZIP manifest read failed') unless defined($n) && $n>=0;
+        last unless $n; $raw.=$buf;
+        fail('ZIP manifest too large') if length($raw)>65536;
+    }
+    my $m=eval {$json->decode($raw)};
+    fail('invalid ZIP JSON manifest') if $@;
+    zip_manifest_valid($m);
+    fail('ZIP second member must be spider.tar') unless $u->nextStream()==1
+        && ($u->getHeaderInfo->{Name}//'') eq 'spider.tar';
+    return ($h,$u,$m,sha256_hex($raw),\@s);
+}
+sub zip_file_unchanged {
+    my ($p,$h,$s)=@_;
+    my @now=stat($h); my @l=lstat($p);
+    fail('ZIP file changed during verification') unless @now && @l
+        && join(':',@now[0,1,2,3,4,5,7,9,10]) eq join(':',@$s[0,1,2,3,4,5,7,9,10])
+        && join(':',@l[0,1,2,3,4,5,7,9,10]) eq join(':',@$s[0,1,2,3,4,5,7,9,10]);
+}
+sub zip_standard_check {
+    my ($p)=@_;
+    zip_require();
+    # Independent central-directory and CRC verification by standard unzip.
+    local @ENV{qw(UNZIP UNZIPOPT ZIPINFO ZIPINFOOPT)};
+    delete @ENV{qw(UNZIP UNZIPOPT ZIPINFO ZIPINFOOPT)};
+    open my $fh,'-|','unzip','-Z1',$p or fail('ZIP member listing');
+    my $names='';
+    while (1) { my $n=read($fh,my $b,1024); fail('ZIP member listing read') unless defined $n;
+        last unless $n; $names.=$b; if(length($names)>1024){close $fh;fail('unexpected ZIP members')} }
+    close $fh or fail('invalid ZIP central directory');
+    fail('unexpected ZIP members or order') unless $names eq "manifest.json\nspider.tar\n";
+    run('unzip','-tqq',$p);
+    return 1;
+}
+sub pax_tar_number {
+    my ($s)=@_;
+    if (ord(substr($s,0,1))&128) {
+        my @b=unpack('C*',$s); fail('negative tar number') if $b[0]&64;
+        $b[0]&=127; my $n=0;
+        for (@b) { $n=$n*256+$_; fail('tar number too large') if $n>9007199254740991; }
+        return $n;
+    }
+    $s =~ s/\A[ \0]+|[ \0]+\z//g;
+    fail('invalid tar octal number') unless $s =~ /\A[0-7]+\z/;
+    my $n=oct($s); fail('tar number too large') if $n>9007199254740991; return $n;
+}
+sub pax_tar_text {
+    my ($s)=@_; $s =~ s/\0.*\z//s; return $s;
+}
+sub pax_path {
+    my ($p)=@_;
+    fail('unsafe tar member path') if !defined($p) || !length($p) || $p =~ /\x00/ || $p =~ m{^/};
+    $p =~ s{\A\./}{}; $p =~ s{/\z}{};
+    return '.' if $p eq '' || $p eq '.';
+    fail('unsafe tar member path') if $p =~ m{(?:^|/)\.\.?(/|$)|//} || length($p)>4096;
+    return $p;
+}
+sub pax_records {
+    my ($s)=@_; my %p;
+    while(length $s) {
+        fail('malformed PAX record') unless $s =~ /\A([1-9]\d{0,8}) /;
+        my $n=0+$1; my $prefix=length($1)+1;
+        fail('malformed PAX length') if $n<=$prefix+2 || $n>length($s);
+        my $r=substr($s,0,$n,'');
+        fail('malformed PAX record ending') unless substr($r,-1) eq "\n";
+        my ($key,$val)=split /=/,substr($r,$prefix,$n-$prefix-1),2;
+        fail('duplicate or unsupported PAX keyword') unless defined($val) && !exists($p{$key})
+            && $key =~ /\A(?:path|linkpath|size|mtime|atime|ctime|uid|gid|uname|gname|hdrcharset|SCHILY\.acl\.(?:access|default)|SCHILY\.xattr\.(?:user\.[^\x00-\x20=]+|system\.posix_acl_(?:access|default)|security\.selinux)|RHT\.security\.selinux)\z/;
+        $p{$key}=$val;
+    }
+    return \%p;
+}
+
+# Validate every PAX member before it is sent to GNU tar. Do not pass arbitrary
+# tar types, duplicate paths, parent traversal, links through symlink parents,
+# external hardlinks, privileged file modes or unknown PAX extraction options.
+# The extractor also uses GNU tar's own safe default path handling. Memory is
+# bounded per entry; regular file data is streamed in 64 KiB chunks.
+sub zip_scan_payload {
+    my ($u,$m,$sink,$limits)=@_;
+    my $total=0; my $sha=Digest::SHA->new(256); my $bytes=0; my $inodes=0;
+    my %seen; my ($pax,$pending); my $end=0;
+    my $read=sub {
+        my ($need)=@_; my $s='';
+        while(length($s)<$need) {
+            my $n=$u->read(my $b,$need-length($s));
+            fail('truncated or corrupt ZIP payload') unless defined($n) && $n>0;
+            $s.=$b;
+        }
+        $total+=length($s); fail('ZIP payload exceeds declared length') if $total>$m->{tar_bytes};
+        $sha->add($s); return $s;
+    };
+    my $emit=sub {$sink->($_[0]) if $sink};
+    my $zeros="\0" x 512;
+    while($total<$m->{tar_bytes}) {
+        my $h=$read->(512);
+        if($h eq $zeros) {
+            fail('dangling PAX header') if $pax;
+            fail('missing second tar end block') unless $read->(512) eq $zeros;
+            $emit->($h.$zeros);
+            while($total<$m->{tar_bytes}) {
+                my $n=$m->{tar_bytes}-$total; $n=65536 if $n>65536;
+                my $z=$read->($n); fail('unexpected data after tar end') if $z =~ /[^\0]/; $emit->($z);
+            }
+            $end=1; last;
+        }
+        my $sum=pax_tar_number(substr($h,148,8));
+        my $check=$h; substr($check,148,8)=' 'x8;
+        fail('invalid PAX tar header checksum/magic') unless unpack('%32C*',$check)==$sum
+            && substr($h,257,6) eq "ustar\0";
+        my $type=substr($h,156,1); my $size=pax_tar_number(substr($h,124,12));
+        if($type eq 'x') {
+            fail('nested or oversized PAX metadata') if $pax || !$size || $size>16*1048576;
+            my $n=512*int(($size+511)/512); my $data=$read->($n);
+            $pax=pax_records(substr($data,0,$size)); $pending=$h.$data; next;
+        }
+        fail('unsupported tar member type') unless $type =~ /\A(?:[0125]|\0)\z/;
+        $type='0' if $type eq "\0";
+        my $name=pax_tar_text(substr($h,0,100)); my $prefix=pax_tar_text(substr($h,345,155));
+        $name="$prefix/$name" if length $prefix;
+        # Also reject traversal in the fallback header when a PAX override is present.
+        pax_path($name);
+        my $path=pax_path($pax && exists($pax->{path})?$pax->{path}:$name);
+        if($pax && exists($pax->{size})) {
+            fail('invalid PAX size') unless $pax->{size}=~/\A\d+\z/ && $pax->{size}<=9007199254740991;
+            $size=0+$pax->{size};
+        }
+        my $mode=pax_tar_number(substr($h,100,8));
+        fail('privileged tar file mode') if ($type eq '0' || $type eq '1') && ($mode&06000);
+        fail('duplicate tar path') if exists $seen{$path};
+        fail('tar must begin with root directory') unless keys(%seen) || ($path eq '.' && $type eq '5');
+        if($path ne '.') {
+            my $parent=dirname($path);
+            fail('tar member parent missing or not a real directory') unless ($seen{$parent}//'') eq 'dir';
+        }
+        for my $excluded (@backup_empty) {
+            fail('excluded backup directory contains payload') if index($path,"$excluded/")==0;
+            fail('excluded backup entry is not a directory') if $path eq $excluded && $type ne '5';
+        }
+        if($type eq '1') {
+            my $link=pax_path($pax && exists($pax->{linkpath})?$pax->{linkpath}:pax_tar_text(substr($h,157,100)));
+            fail('tar hardlink target is not an earlier regular file') unless ($seen{$link}//'') eq 'file';
+        }
+        if($type eq '2') {
+            my $link=$pax && exists($pax->{linkpath})?$pax->{linkpath}:pax_tar_text(substr($h,157,100));
+            fail('unsafe tar symlink target') if $link =~ /\x00/ || !length($link) || length($link)>4096;
+        }
+        fail('unexpected payload for non-regular tar entry') if $type ne '0' && $size;
+        if($pax && ($m->{source_uid}!=$owner || $m->{source_gid}!=$group)) {
+            fail('cross-account restore requires ACL review') if grep {/^SCHILY\.(?:acl\.|xattr\.system\.posix_acl_)/} keys %$pax;
+        }
+        $seen{$path}= $type eq '5'?'dir':$type eq '2'?'symlink':'file';
+        ++$inodes; $bytes+=4096+4096*int(($size+4095)/4096)+($pending?length($pending):0);
+        fail('ZIP entry limit exceeded') if $inodes>1000000;
+        fail('insufficient extraction capacity') if $limits && ($bytes>$limits->{bytes} || $inodes>$limits->{inodes});
+        $emit->(($pending//'').$h); undef $pax; undef $pending;
+        my $remaining=512*int(($size+511)/512);
+        while($remaining) {my $n=$remaining>65536?65536:$remaining; $emit->($read->($n)); $remaining-=$n;}
+    }
+    fail('tar end marker missing') unless $end;
+    my $n=$u->read(my $extra,1); fail('ZIP payload length or CRC mismatch') unless defined($n) && $n==0;
+    fail('ZIP payload SHA-256 mismatch') unless $sha->hexdigest eq $m->{payload_sha};
+    fail('unexpected extra ZIP stream') unless $u->nextStream()==0;
+    for my $d (@persistent,'perl') {fail("ZIP missing required directory $d") unless ($seen{$d}//'') eq 'dir';}
+    for my $f ('local/DXVars.pm','perl/cluster.pl') {fail("ZIP missing required regular file $f") unless ($seen{$f}//'') eq 'file';}
+    return {bytes=>$bytes,inodes=>$inodes,sqlite_bytes=>0,sqlite_inodes=>0};
+}
+sub zip_read_point {
+    my ($p)=@_;
+    return owner_file_call(sub {zip_read_point($p)},1) if !$fs_child && $owner;
+    fail('select a published .zip file, not a partial archive') unless $p =~ /\.zip\z/;
+    fail('ZIP source overlaps installation or transaction') if under($p,$root) || (defined($work) && under($p,$work));
+    my ($h,$u,$m,$ms,$s)=zip_open_archive($p);
+    zip_file_unchanged($p,$h,$s); $u->close; close $h;
+    return {kind=>'zip',external=>1,path=>$p,workspace=>dirname($p),sha=>$m->{payload_sha},meta_sha=>$ms,
+        updated=>$m->{created},display=>$m->{revision}};
+}
+sub zip_verify_point {
+    my ($point,$limits,$standard)=@_;
+    return owner_file_call(sub {zip_verify_point($point,$limits,$standard)},1) if !$fs_child && $owner;
+    my ($h,$u,$m,$ms,$st)=zip_open_archive($point->{path});
+    fail('ZIP manifest changed since selection') unless $ms eq $point->{meta_sha} && $m->{payload_sha} eq $point->{sha};
+    my $size=zip_scan_payload($u,$m,undef,$limits);
+    zip_standard_check($point->{path}) if $standard;
+    zip_file_unchanged($point->{path},$h,$st); $u->close; close $h;
+    return {manifest=>$m,size=>$size};
+}
+sub zip_capacity_limits {
+    my ($free,$in)=available_capacity();
+    # Use the minimum operational reserve rather than 5% of all free space for
+    # the streaming upper limit. A second exact capacity check follows scan.
+    my ($mb,$mn)=capacity_margin(0,0);
+    fail('insufficient extraction reserve') if $free<=$mb || $in<=$mn;
+    return {bytes=>$free-$mb,inodes=>$in-$mn};
+}
+sub zip_extract_point {
+    my ($point,$dest,$checked)=@_;
+    return owner_file_call(sub {zip_extract_point($point,$dest,$checked)},1) if !$fs_child && $owner;
+    $checked//=zip_verify_point($point,zip_capacity_limits(),1);
+    my $size=$checked->{size}; my ($mb,$mn)=capacity_margin($size->{bytes},$size->{inodes});
+    capacity_check($size->{bytes}+$mb,$size->{inodes}+$mn,1);
+    fail('restore candidate already exists') if exists_path($dest);
+    mkdir($dest,0700) or fail("restore candidate mkdir: $!");
+    my $id=ident($dest);
+    my $ok=eval {
+        my ($h,$u,$m,$ms,$st)=zip_open_archive($point->{path});
+        fail('ZIP changed before extraction') unless $ms eq $point->{meta_sha} && $m->{payload_sha} eq $point->{sha};
+        local $SIG{PIPE}='IGNORE';
+        open my $out,'|-','tar','--extract','--file=-','--directory='.$dest,'--numeric-owner',
+            '--no-same-owner','--same-permissions','--acls','--xattrs','--xattrs-include=*','--selinux',
+            '--delay-directory-restore' or fail('restore tar pipe');
+        binmode $out;
+        my $worked=eval {zip_scan_payload($u,$m,sub {print {$out} $_[0] or fail('tar extraction write failed')},
+            {bytes=>$size->{bytes},inodes=>$size->{inodes}});1};
+        my $e=$@; my $closed=close $out;
+        die $e unless $worked; fail('tar extraction failed') unless $closed;
+        zip_file_unchanged($point->{path},$h,$st);$u->close;close $h;
+        fail('restore candidate identity changed') unless same(ident($dest),$id);
+        # Compare the full metadata/content stream with neutral numeric ownership
+        # before applying the existing candidate-only permission normalization.
+        manifest($dest,'.');
+        for my $part (@backup_empty) {
+            my $d="$dest/$part"; next unless exists_path($d);
+            fail('unsafe excluded directory after extraction') unless -d $d && !-l $d;
+            opendir my $dh,$d or fail('cannot inspect excluded directory');
+            my @children=grep {$_ ne '.' && $_ ne '..'} readdir $dh; closedir $dh;
+            fail('excluded directory not empty after extraction') if @children;
+        }
+        my $portable=zip_source_stream($dest,1);
+        fail('extracted ZIP content or metadata mismatch') unless $portable->{sha} eq $m->{portable_sha};
+        my $v=zip_revision($dest);
+        fail('ZIP Git revision mismatch') unless $json->encode($v) eq $json->encode($m->{revision});
+        owner_tree_preflight($dest);
+        my $content=manifest($dest,':normalized-mode','.');
+        normalize_candidate_modes($dest,0);
+        fail('ZIP restore content changed during permission normalization') unless manifest($dest,':normalized-mode','.') eq $content;
+        sync_tree($dest);
+        1;
+    };
+    if(!$ok) { my $e=$@; eval {remove_candidate_part($dest) if same(ident($dest),$id);}; print STDERR $@ if $@; die $e; }
+    return manifest($dest,'.');
+}
+sub external_backup_zip {
+    my ($base,$name)=@_;
+    return owner_file_call(sub {external_backup_zip($base,$name)},1) if !$fs_child && $owner;
+    zip_require(); fail('invalid backup ZIP name') unless manager_zip_name($name);
+    fail('backup base changed') unless sysop_backup_base() eq $base;
+    unless(exists_path($base)) {
+        mkdir($base,0700) or fail("mkdir backup base: $!");
+        chown($owner,$group,$base)==1 or fail('backup base owner') if $>==0;
+        chmod(0700,$base) or fail('backup base mode'); sync_dir(dirname($base));
+    }
+    fail('backup base changed') unless sysop_backup_base() eq $base;
+    my $base_id=ident($base); my $source_id=ident($root);
+    no_mounts($root);
+    # Audit the filtered tree, not the excluded logs; do not read a full
+    # additional uncompressed archive solely for this safety check.
+    walk("$root/.",sub {},(stat($root))[0],undef,backup_prune($root));
+    my $measured=zip_measure_source($root);
+    my $portable=zip_source_stream($root,1);
+    my $m={format=>'DXSpider Manager ZIP/PAX',schema=>1,created=>time,source_uid=>$owner,source_gid=>$group,
+        revision=>zip_revision($root),excluded_contents=>[ @backup_empty ],tar_bytes=>$measured->{bytes},
+        payload_sha=>$measured->{sha},portable_sha=>$portable->{sha}};
+    zip_manifest_valid($m); my $raw=$json->encode($m)."\n";
+    my $budget=zip_compressed_budget($measured->{compressed});
+    my ($mb,$mn)=capacity_margin($budget,2);capacity_check($budget+$mb,2+$mn,1);
+    my $dest="$base/$name"; my $stage="$dest.partial";
+    fail('backup ZIP destination occupied') if exists_path($dest)||exists_path($stage);
+    sysopen my $fh,$stage,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600 or fail("create partial ZIP: $!");
+    my @f=stat($fh); binmode $fh;
+    my $ok=eval {
+        chown($owner,$group,$fh)==1 or fail('backup ZIP owner') if $>==0;
+        chmod(0600,$fh)==1 or fail('backup ZIP mode');
+        my $z=IO::Compress::Zip->new($fh,Name=>'manifest.json',Zip64=>1,Level=>6,AutoClose=>0);
+        unless($z) {no warnings 'once'; fail('ZIP initialization: '.$IO::Compress::Zip::ZipError);}
+        $z->print($raw) or fail('ZIP manifest write');
+        $z->newStream(Name=>'spider.tar',Zip64=>1,Level=>6) or fail('ZIP payload stream');
+        my $last_check=0;
+        my $written=zip_source_stream($root,0,sub {$z->print($_[0]) or fail('ZIP payload write');
+            my $position=(stat($fh))[7]; fail('ZIP exceeded measured capacity bound') if $position>$budget;
+            if($position-$last_check>=32*1048576) {
+                capacity_check($budget-$position+$mb,$mn,1); $last_check=$position;
+            }
+        });
+        fail('backup source changed during ZIP creation') unless $written->{sha} eq $m->{payload_sha} && $written->{bytes}==$m->{tar_bytes};
+        $z->close or fail('ZIP close'); $fh->flush or fail('ZIP flush');
+        fail('ZIP exceeded measured capacity bound') if (stat($fh))[7]>$budget;
+        capacity_check($mb,$mn,1);
+        $fh->sync or fail('ZIP sync'); close $fh or fail('ZIP close file');
+        my $p={path=>$stage,sha=>$m->{payload_sha},meta_sha=>sha256_hex($raw)};
+        zip_verify_point($p,undef,1);
+        fail('backup source identity changed') unless same(ident($root),$source_id);
+        fail('backup source changed after archive') unless manifest($root,':backup','.') eq $m->{payload_sha};
+        fail('backup base identity changed') unless same(ident($base),$base_id);
+        # Atomic publication in the private owner-controlled directory.
+        move_tree($stage,$dest);
+        1;
+    };
+    if(!$ok) {my $e=$@; eval {close $fh if defined fileno($fh);my @s=lstat($stage);unlink($stage) if @s && $s[0]==$f[0] && $s[1]==$f[1] && !exists_path($dest);}; die $e;}
+    return {sha=>$m->{payload_sha},meta_sha=>sha256_hex($raw),bytes=>(stat($dest))[7],created=>$m->{created},path=>$dest};
+}
+
+# A directory backup from RC5/RC6 may have lost its protected journal. Import
+# establishes an integrity baseline now, never claims verification at creation.
+sub orphan_backup_point {
+    my ($p,$hash)=@_;
+    require_no_unknown_writers({},$p) if $hash && !$fs_child;
+    return owner_file_call(sub {orphan_backup_point($p,$hash)},1) if !$fs_child && $owner;
+    my $b=sysop_backup_base();
+    fail('not a Manager directory backup') unless $p =~ m{\A\Q$b\E/spider-\d{8}-\d{6}-[0-9a-f]{12}/spider\z};
+    my @w=lstat(dirname($p)); my @s=lstat($p);
+    fail('unsafe directory backup wrapper') unless @w && S_ISDIR($w[2]) && $w[4]==$owner && $w[5]==$group
+        && ($w[2]&0777)==0700 && @s && S_ISDIR($s[2]) && (realpath($p)//'') eq $p;
+    no_mounts($p);
+    my $v={kind=>'orphan',path=>$p,workspace=>dirname($p),external=>1,updated=>$w[9]};
+    if($hash) {
+        $v->{sha}=manifest($p,':backup','.');
+        verify_restore_point($v);
+    }
+    return $v;
+}
+sub autonomous_backup_points {
+    if(!$fs_child && $owner) {return @{owner_file_call(sub {[autonomous_backup_points()]},1)};}
+    my $b=sysop_backup_base(); return () unless -d $b;
+    opendir my $dh,$b or fail('cannot list SYSOP backups');
+    my @names=sort grep {manager_zip_name($_) || /\Aspider-\d{8}-\d{6}-[0-9a-f]{12}\z/} readdir $dh;
+    closedir $dh; my @p;
+    for my $n (@names) {
+        my $v=eval {manager_zip_name($n)?zip_read_point("$b/$n"):orphan_backup_point("$b/$n/spider",0)};
+        push @p,$v if $v;
+        print STDERR "Backup not offered ($n): $@" if !$v && $@;
+    }
+    return @p;
 }
 
 sub copy_backup {
@@ -1536,13 +2069,22 @@ sub copy_backup {
 }
 
 sub remove_candidate_part {
-    my ($p) = @_;
+    my ($p, $committed_old) = @_;
+    if ($committed_old) {
+        # Only called after durable COMMITTED intent and identity/mount checks.
+        # File::Path safe=>1 skips read-only Git objects even when unlink is
+        # permitted by their parent. GNU rm unlinks without chmod (including
+        # hardlinked objects) and does not follow symlinks or cross filesystems.
+        run('rm', '-rf', '--one-file-system', '--', $p);
+        fail("remove $p failed: tree remains") if exists_path($p);
+        return;
+    }
     if (-l $p || (-e $p && !-d $p)) {
         unlink $p or fail("unlink $p: $!")
     }  elsif (-d $p) {
         my $err;
         remove_tree($p, {safe => 1, error => \$err});
-        fail("remove $p failed") if @$err || exists_path($p)
+        fail("remove $p failed: ".$json->encode($err // [])) if ($err && @$err) || exists_path($p)
     }
 }
 
@@ -1574,10 +2116,11 @@ sub copy_persistent {
 # non-root worker, verify contents/metadata apart from the explicitly approved
 # UID/GID mapping, then apply a non-widening permission policy to the candidate.
 sub normalization_audit {
-    my ($tree) = @_;
+    my ($tree, $strict) = @_;
     if (!$fs_child && $owner) {
-        return owner_file_call(sub {normalization_audit($tree)}, 1);
+        return owner_file_call(sub {normalization_audit($tree, $strict)}, 1);
     }
+    my $vanished = 0;
     no_mounts($tree);
     my (%counts, %modes, @bad, @blocked);
     my $total = 0;
@@ -1587,6 +2130,7 @@ sub normalization_audit {
     my %links;
     walk($tree, sub {
         my ($path, $st) = @_;
+        if (!$strict && !exists_path($path)) { ++$vanished; return; }
         ++$total;
         ++$counts{"$st->[4]:$st->[5]"};
         ++$modes{sprintf('%04o', $st->[2]&07777)};
@@ -1595,8 +2139,6 @@ sub normalization_audit {
             push @bad, {path => $path, uid => $st->[4], gid => $st->[5],
                 mode => sprintf('%04o', $st->[2]&07777)};
         }
-        push @blocked, "unexpected foreign owner: $path"
-            if $st->[4] != $owner && $st->[4] != 0;
         if (S_ISDIR($st->[2])) {
             push @blocked, "unreadable/unsearchable directory: $path" unless -r $path && -x $path;
         } elsif (S_ISREG($st->[2])) {
@@ -1608,8 +2150,12 @@ sub normalization_audit {
             $links{$key}[0]++;
             $links{$key}[1] = $st->[3];
         }
-    }, $dev);
-    push @blocked, 'hardlink outside installation' if grep {$_->[0] != $_->[1]} values %links;
+    }, $dev, $strict ? undef : \$vanished);
+    if (grep {$_->[0] != $_->[1]} values %links) {
+        if ($strict || !$vanished) { push @blocked, 'hardlink outside installation'; }
+        else { print "NOTICE: transient entries; hardlinks will be checked again after stop.\n"; }
+    }
+    print "NOTICE: $vanished transient entries disappeared; strict inventory after stop.\n" if $vanished;
     print "NORMALIZATION AUDIT entries=$total different=", scalar(@bad), "\n";
     print '  ', $_, ': ', $counts{$_}, "\n" for sort keys %counts;
     print '  MODE ', $_, ': ', $modes{$_}, "\n" for sort keys %modes;
@@ -1620,15 +2166,15 @@ sub normalization_audit {
 }
 
 sub normalization_preflight {
-    my ($tree, $additional_backup) = @_;
+    my ($tree, $additional_backup, $strict) = @_;
     if (!$owner) {
         my $reason = '';
         fail("root-run normalization requires a root-only target group ($reason)")
             unless private_sysop_group($tree, 0, $group, \$reason, 1);
     }
-    my $audit = normalization_audit($tree);
+    my $audit = normalization_audit($tree, $strict);
     fail('normalization blocked; review ownership and access audit in log') if $audit->{blocked};
-    fail('exact additional backup cannot be preserved by non-root worker; original tree retained; choose no additional backup or cancel')
+    fail('exact additional backup cannot be preserved by non-root worker; save required data separately or cancel')
         if $additional_backup && $audit->{not_preservable};
     return $audit;
 }
@@ -1659,7 +2205,7 @@ sub normalize_candidate_modes {
         fail("candidate ownership mismatch: $path") unless $st->[4] == $owner && $st->[5] == $group;
         return if S_ISLNK($st->[2]);
         my $rel = substr($path, length($tree));
-        my $fresh = $fresh_code && $owner && length($rel)
+        my $fresh = $fresh_code
             && $rel !~ m{^/(?:\.git|local|local_data|local_cmd|filter|connect|scripts)(?:/|$)};
         return if $rel =~ m{^/\.git(?:/|$)}; # Git metadata permissions preserved
         my $mode = candidate_mode($st->[2], $fresh);
@@ -1855,25 +2401,41 @@ sub process_references {
         $v =~ s/ \(deleted\)$//;
         return scalar grep {under($v, $_)} @trees
     };
-    return 'cwd' if $matches->($p->{cwd});
-    return 'argv' if grep {$matches->($_)} @{$p->{argv}};
+    # cwd and arbitrary argv are not evidence of a writer. Keep explicit
+    # service discovery even for a Perl service with no writable descriptor yet.
+    for my $tree (@trees) {
+        for my $role (qw(spider web admin)) {
+            return "service-$role" if observed_process_role($p, $tree, $role);
+        }
+        # Preserve detection of nonstandard manual cluster launch arguments.
+        return 'service-spider' if manual_candidate($p) && $matches->($p->{cwd});
+    }
     my $exe = readlink("/proc/$pid/exe")//'';
     return 'exe' if $matches->($exe);
     if (opendir(my $dh, "/proc/$pid/fd")) {
         my @fds = grep {/^[0-9]+$/} readdir $dh;
         closedir $dh;
         for my $fd (@fds) {
-            my $v = readlink("/proc/$pid/fd/$fd")//'';
-            return 'open-fd' if $matches->($v)
+            my $path = "/proc/$pid/fd/$fd";
+            my $v = readlink($path)//'';
+            next unless $matches->($v);
+            my $info = optional_read("/proc/$pid/fdinfo/$fd");
+            my ($flags) = $info =~ /^flags:\s+([0-7]+)\s*$/m;
+            # Ignore vanished or reused descriptors, not an unreadable live one.
+            next unless (readlink($path)//'') eq $v;
+            return "fd-mode-unavailable:$fd" unless defined $flags;
+            my $mode = oct($flags) & O_ACCMODE;
+            return "write-fd:$fd" if $mode == O_WRONLY || $mode == O_RDWR;
         }
     } elsif (!$fixture && @{$p->{argv}}) {
         my $now = proc_info($pid);
         return 'fd-inspection-unavailable' if $now && $now->{start} eq $p->{start}
     }
-    # mmap can keep a SQLite database open without an ordinary descriptor.
+    # Private mappings and read-only shared mappings cannot write back to disk.
+    # A writable shared mapping may outlive the descriptor that created it.
     for my $line (split /\n/, optional_read("/proc/$pid/maps")) {
         my @f = split /\s+/, $line, 6;
-        return 'mapping' if @f == 6 && $matches->($f[5])
+        return 'write-shared-mapping' if @f == 6 && $f[1] =~ /^.w.s$/ && $matches->($f[5]);
     }
     return '';
 }
@@ -1938,8 +2500,9 @@ sub unit_info {
         $gid_ok = defined($gid) && $gid == $p->{gid};
     }
     my $alias = (realpath('/spider')//'') eq $root;
-    my $process_assoc = $p && (under($p->{cwd}, $root) || grep {under($_, $root) || ($alias
-        && under($_, '/spider'))} @{$p->{argv}});
+    my $process_assoc = $p && ($systemd_fixture
+        ? (under($p->{cwd}, $root) || grep {under($_, $root)} @{$p->{argv}})
+        : observed_process_role($p, $root, $r));
     $h{confirmed} = (
         $assoc && $p && $uid_ok && $gid_ok && $process_assoc
         && ($h{SubState}//'') eq 'running'
@@ -1975,7 +2538,12 @@ sub service_entry_points {
         return () unless @args == 1;
         $entry = $args[0];
     } else {
-        return () unless @args == 1;
+        # The historical DXSpider service has ExecStart=/spider/perl/cluster.pl > /dev/null.
+        # systemd passes these two tokens as literal arguments, not shell redirection.
+        # Recognize this exact upstream form only for a direct cluster.pl invocation.
+        my $historical = @args == 3 && $path =~ m{/perl/cluster\.pl\z}
+            && $args[1] eq '>' && $args[2] eq '/dev/null';
+        return () unless @args == 1 || $historical;
         $entry = $path;
     }
     return () unless $entry =~ m{\A(/[A-Za-z0-9_./-]+?)/(perl/cluster\.pl|dxweb/start\.pl|dxweb-admin/admin\.pl)\z};
@@ -2057,7 +2625,9 @@ sub resolve_service_inventory {
         if (!defined $r) {
             # WorkingDirectory alone cannot identify the role of a wrapper.
             if (service_references_tree($v)) {
-                push @block, "Unrecognized associated unit: $name";
+                my $actual = unit_info('spider', $name);
+                push @block, "Unrecognized active associated unit: $name"
+                    unless $actual->{ok} && unit_stopped($actual);
             }
             next;
         }
@@ -2070,7 +2640,8 @@ sub resolve_service_inventory {
         # Keep the observed account visible even when the operational policy
         # blocks this otherwise unambiguously associated custom unit.
         my $problem = unit_definition_error($actual, $r);
-        push @block, "Unverified custom unit: $name ($problem)" if length $problem;
+        push @block, "Unverified custom unit: $name ($problem)"
+            if length($problem) && !unit_stopped($actual);
         if (($u{$r}{LoadState}//'') ne 'not-found') {
             push @block, "Multiple or conflicting units for $r: $u{$r}{name}, $name";
             next;
@@ -2084,7 +2655,10 @@ sub service_inventory {
     my %standard = map {$_ => unit_info($_)} @stop;
     return (\%standard, []) if $systemd_fixture;
     my ($ok, $records) = service_catalogue();
-    return (\%standard, LIVE_ENABLED?['Complete systemd inventory unavailable']:[]) unless $ok;
+    if (!$ok) {
+        print "WARNING: optional custom-unit catalogue unavailable; checking standard units and actual processes.\n";
+        return (\%standard, []);
+    }
     # Preserve the previously validated contract for the three standard
     # unit names. Custom units additionally require the direct entry point.
     return resolve_service_inventory($records, \%standard);
@@ -2115,52 +2689,36 @@ sub known_unit_processes {
     return \%known;
 }
 
-# A process-only stop is accepted solely for a direct DXSpider entry point.
-# All other unit roles keep the original group-wide kill policy.
+# Definition identity is separate from the unit's own stop policy.
 sub unit_definition_error {
     my ($v, $role) = @_;
     return 'systemd status unavailable' unless $v->{ok};
     return 'unit is not loaded' unless ($v->{LoadState}//'') eq 'loaded';
     return 'unit is not associated with the selected installation' unless $v->{associated};
-    return 'unit definition could not be verified' unless $v->{unit_sha};
-    return 'NeedDaemonReload is not no' unless ($v->{NeedDaemonReload}//'') eq 'no';
-    my $kill = $v->{KillMode}//'';
-    return '' if $kill =~ /\A(?:control-group|mixed)\z/;
-    if ($kill eq 'process' && ($role//'') eq 'spider') {
-        for my $entry (service_entry_points($v)) {
-            next unless $entry->[1] eq 'spider';
-            my $tree = $entry->[0];
-            return '' if $tree eq $root || (realpath($tree)//'') eq $root;
-            # Same restricted alias exception as unit_info during rollback.
-            return '' if $tree eq '/spider' && $j
-                && ($j->{state}//'') eq 'ROLLING_BACK' && !exists_path($root)
-                && -l '/spider' && (readlink('/spider')//'') eq $root;
-        }
-        return 'KillMode=process requires a verified direct DXSpider entry point';
-    }
-    return 'unsupported KillMode='.(length($kill) ? $kill : '(unknown)');
+    return 'unit definition could not be read' unless $v->{unit_sha};
+    return 'unit has pending systemd reload; reconcile its definition before restarting'
+        if ($v->{NeedDaemonReload}//'') ne 'no';
+    return '';
 }
 
 sub unit_definition_ok {
     return unit_definition_error(@_) eq '';
 }
 
-# A process-only stop cannot be relied on to terminate any other member.
-# Refuse an active unit with additional processes BEFORE any service stops,
-# and repeat this check immediately before stopping DXSpider itself.
+# Before stop, confirm the main process identity. After stop, verify the whole cgroup.
 sub unit_stop_error {
     my ($v, $role) = @_;
     my $problem = unit_definition_error($v, $role);
     return $problem if length $problem;
-    return '' unless ($v->{KillMode}//'') eq 'process'
-        && ($v->{ActiveState}//'') eq 'active';
-    return 'process-only stop: MainPID identity not verified' unless $v->{confirmed};
-    my $members = unit_members($v);
-    my $pid = $v->{MainPID}//0;
-    return 'process-only stop: MainPID missing or changed in cgroup'
-        unless $pid && same($members->{$pid}, $v->{pid_start});
-    my @extra = sort {$a <=> $b} grep { $_ != $pid } keys %$members;
-    return 'process-only stop: additional cgroup PIDs: '.join(', ', @extra) if @extra;
+    return 'active service process not verified'
+        if ($v->{ActiveState}//'') eq 'active' && !$v->{confirmed};
+    if (($v->{ActiveState}//'') eq 'active' && ($v->{KillMode}//'') eq 'process') {
+        my $members = unit_members($v);
+        return 'process-only stop: MainPID missing or changed in cgroup'
+            unless $v->{MainPID} && same($members->{$v->{MainPID}}, $v->{pid_start});
+    }
+    # systemctl owns the stop policy. adapter_stop checks PID and cgroup
+    # after the stop. Never rename a tree if a process remains.
     return '';
 }
 
@@ -2194,7 +2752,7 @@ sub manual_companion_safe {
     my ($v) = @_;
     return 0 unless $v->{ok};
     my $load = $v->{LoadState}//'';
-    return 0 unless $load eq 'not-found' || unit_definition_ok($v, 'spider');
+    return 0 unless $load eq 'not-found' || ($load eq 'loaded' && $v->{associated} && $v->{unit_sha});
     return unit_stopped($v);
 }
 
@@ -2316,6 +2874,41 @@ sub require_listener {
     return join(',', sort map {$_->{inode}} @l);
 }
 
+# Only positively identified separate PID, mount and network namespaces
+# qualify. Unknown or partially shared namespaces remain subject to the guard.
+sub process_namespace_ids {
+    my ($pid) = @_;
+    my @ids = map {readlink("/proc/$pid/ns/$_") // ''} qw(pid mnt net);
+    return \@ids;
+}
+
+sub namespaces_fully_separate {
+    my ($self, $other) = @_;
+    return 0 unless @$self == 3 && @$other == 3;
+    my @types = qw(pid mnt net);
+    for my $i (0..2) {
+        my $kind = $types[$i];
+        return 0 unless $self->[$i] =~ /\A$kind:\[\d+\]\z/
+            && $other->[$i] =~ /\A$kind:\[\d+\]\z/
+            && $self->[$i] ne $other->[$i];
+    }
+    return 1;
+}
+
+sub isolated_foreign_process {
+    my ($p) = @_;
+    my $pid = $p->{pid};
+    my $self = process_namespace_ids('self');
+    my $other = process_namespace_ids($pid);
+    return 0 unless namespaces_fully_separate($self, $other);
+    my $now = proc_info($pid);
+    return 0 unless $now && $now->{start} eq $p->{start};
+    my $again = process_namespace_ids($pid);
+    return 0 unless @$again == 3;
+    for my $i (0..2) { return 0 unless $other->[$i] eq $again->[$i]; }
+    return 1;
+}
+
 sub manual_candidate {
     my ($p) = @_;
     my @a = @{$p->{argv}};
@@ -2350,6 +2943,44 @@ sub manual_tree_candidate {
     return 0 unless -f "$tree/perl/cluster.pl" && !-l "$tree/perl"
         && !-l "$tree/perl/cluster.pl";
     return (realpath("$tree/perl/cluster.pl")//'') eq "$tree/perl/cluster.pl";
+}
+
+# Check the actual process, not a textual restriction on ExecStart. Trailing
+# arguments belong to the SYSOP's existing service, which systemd restarts.
+sub observed_process_role {
+    my ($p, $tree, $role) = @_;
+    my @a = @{$p->{argv}//[]};
+    return 0 unless @a;
+    my $exe = readlink("/proc/$p->{pid}/exe")//'';
+    return 0 unless basename($exe) =~ /\Aperl(?:[0-9.]+)?\z/;
+    if (basename($a[0]) =~ /\Aperl(?:[0-9.]+)?\z/) {
+        shift @a;
+        shift @a while @a && $a[0] =~ /\A-(?:w|W|T|t)\z/;
+    }
+    return 0 unless @a;
+    my $arg = $a[0];
+    my $actual = realpath($arg =~ m{^/} ? $arg : "$p->{cwd}/$arg")//'';
+    return 1 if $role eq 'spider' && $actual eq "$tree/perl/cluster.pl";
+    return 1 if $role eq 'spider' && manual_tree_candidate($p,$tree);
+    return 1 if $role eq 'web' && ($actual eq "$tree/dxweb/start.pl" || $actual eq "$tree/dxweb/app.pl");
+    return 1 if $role eq 'admin' && $actual eq "$tree/dxweb-admin/admin.pl";
+    return 0;
+}
+
+sub unmanaged_web_role {
+    my ($p, $tree) = @_;
+    my @a = @{$p->{argv} // []};
+    return undef unless @a >= 2 && basename($a[0]) =~ /\Aperl(?:[0-9.]+)?\z/;
+    my $exe = readlink("/proc/$p->{pid}/exe") // '';
+    return undef unless basename($exe) =~ /\Aperl(?:[0-9.]+)?\z/;
+    shift @a;
+    shift @a if @a && $a[0] eq '-w';
+    return undef unless @a;
+    my $path = realpath($a[0] =~ m{^/} ? $a[0] : "$p->{cwd}/$a[0]");
+    return undef unless defined $path && -f $path;
+    return 'web' if $path eq "$tree/dxweb/app.pl" || $path eq "$tree/dxweb/start.pl";
+    return 'admin' if $path eq "$tree/dxweb-admin/admin.pl";
+    return undef;
 }
 
 sub manual_launch_match {
@@ -2544,7 +3175,7 @@ sub integration_check {
         };
         print "PROBE OBSERVATION $r BLOCK: $@" unless $ok;
     }
-    my $d = local_changes($root);
+    my $d = installed_git_changes($root);
     if ($d eq 'NO_GIT') {
         print "LOCAL CHANGES NO_GIT\n"
     } else {
@@ -2905,9 +3536,59 @@ sub proc_groups {
     return [sort {$a<=>$b} grep {length} split /\s+/, $s]
 }
 
+sub manual_web_launch_match {
+    my ($p, $role) = @_;
+    return 0 unless $role eq 'web' || $role eq 'admin';
+    return 0 unless observed_process_role($p, $root, $role) && $p->{uid} == $owner
+        && $p->{ruid} == $p->{uid} && $p->{rgid} == $p->{gid};
+    my $dir = $role eq 'web' ? 'dxweb' : 'dxweb-admin';
+    return 0 unless $p->{cwd} eq $root || $p->{cwd} eq "$root/$dir";
+    return 0 unless (realpath($p->{cwd})//'') eq $p->{cwd};
+    my @a = @{$p->{argv}};
+    return 0 unless @a == 5 && basename($a[0]) =~ /\Aperl(?:[0-9.]+)?\z/;
+    my $entry = realpath($a[1] =~ m{^/} ? $a[1] : "$p->{cwd}/$a[1]")//'';
+    return 0 unless $entry eq "$root/$dir/".($role eq 'web'?'app.pl':'admin.pl');
+    return 0 unless $a[2] eq 'daemon' && $a[3] eq '-l'
+        && $a[4] =~ m{\Ahttp://(?:127\.0\.0\.1|0\.0\.0\.0|localhost|\[::\]|\[::1\]):([1-9]\d{0,4})\z} && $1<65536;
+    return 1;
+}
+
+sub manual_environment {
+    my ($p) = @_;
+    my $data = read_file("/proc/$p->{pid}/environ");
+    fail('manual environment unavailable or oversized') unless length($data) && length($data)<1048576;
+    my %env;
+    for my $entry (split /\0/, $data) {
+        my ($k,$v) = split /=/, $entry, 2;
+        fail('manual environment cannot be reproduced') unless defined($v)
+            && length($k) && !exists($env{$k});
+        $env{$k} = $v;
+    }
+    my ($mask) = optional_read("/proc/$p->{pid}/status") =~ /^Umask:\s*([0-7]{4})\s*$/m;
+    fail('manual process umask unavailable') unless defined $mask;
+    return ($data, $mask, \%env);
+}
+
+# The launch environment may contain secrets. Keep it only in a protected
+# root-owned transaction file, never in the journal or UI/log output.
+sub save_manual_environments {
+    for my $r (@start) {
+        my $s = $j->{services}{$r};
+        next unless ($s->{kind}//'') eq 'manual' && $s->{env_sha};
+        my $p = manual_process($s) or fail("manual $r disappeared before stop");
+        my ($raw,$mask) = manual_environment($p);
+        fail("manual $r launch context changed") unless sha256_hex($raw) eq $s->{env_sha}
+            && $mask eq $s->{umask};
+        atomic_write("$work/manual-$r.env", $raw);
+    }
+}
+
 sub manual_contract {
-    my ($p, $probe) = @_;
-    fail('manual launch not confirmed') unless manual_launch_match($p) && @{$p->{argv}} == 2;
+    my ($p, $probe, $r) = @_;
+    $r //= 'spider';
+    fail('manual launch not confirmed') unless $r eq 'spider'
+        ? (manual_launch_match($p) && @{$p->{argv}} == 2)
+        : manual_web_launch_match($p, $r);
     my $exe = readlink("/proc/$p->{pid}/exe")//'';
     fail('unsafe Perl executable') unless $exe eq realpath($^X) && -f $exe && -x $exe;
     my @e = stat($exe);
@@ -2926,6 +3607,14 @@ sub manual_contract {
         gid => $p->{gid}, groups => $groups, home => $home, user => $user, exe => $exe,
         initial_process => {%$id}, initial_argv => [@{$p->{argv}}], initial_cwd => $p->{cwd},
         process => $id, probe => $probe};
+    if ($r ne 'spider') {
+        my ($raw,$mask) = manual_environment($p);
+        $s->{role} = $r;
+        $s->{launch_dir} = $p->{cwd};
+        $s->{launch_args} = [@{$p->{argv}}[1..$#{$p->{argv}}]];
+        $s->{env_sha} = sha256_hex($raw);
+        $s->{umask} = $mask;
+    }
     manual_probe($s) if $probe;
     return $s;
 }
@@ -2936,22 +3625,39 @@ sub manual_process {
     return undef unless $id && $id->{boot} eq boot_id();
     my $p = proc_info($id->{pid});
     return undef unless $p && $p->{start} eq $id->{start};
-    if ($s->{launch_pending} && @{$p->{argv}} != 2) {
+    my $r = $s->{role}//'spider';
+    my $argc = $r eq 'spider' ? 2 : 1+@{$s->{launch_args}};
+    if ($s->{launch_pending} && @{$p->{argv}} != $argc) {
         for (1..30) {
             sleep .1;
             $p = proc_info($id->{pid});
             return undef unless $p && $p->{start} eq $id->{start};
-            last if @{$p->{argv}} == 2
+            last if @{$p->{argv}} == $argc
         }
     }
     fail('journal manual PID no longer matches launch contract') unless $p->{uid} == $s->{uid}
         && $p->{gid} == $s->{gid} && $p->{ruid} == $s->{uid} && $p->{rgid} == $s->{gid}
         && $json->encode(proc_groups($p->{pid})) eq $json->encode($s->{groups})
-        && (readlink("/proc/$p->{pid}/exe")//'') eq $s->{exe} && @{$p->{argv}} == 2
-        && basename($p->{argv}[0]) =~ /\Aperl(?:[0-9.]+)?\z/ && ($p->{argv}[1] eq './cluster.pl'
-        || $p->{argv}[1] eq 'cluster.pl' || $p->{argv}[1] eq "$root/perl/cluster.pl")
-        && ($p->{cwd} eq $root || $p->{cwd} eq "$root/perl");
+        && (readlink("/proc/$p->{pid}/exe")//'') eq $s->{exe} && @{$p->{argv}} == $argc
+        && basename($p->{argv}[0]) =~ /\Aperl(?:[0-9.]+)?\z/
+        && ($r eq 'spider' ? (($p->{argv}[1] eq './cluster.pl' || $p->{argv}[1] eq 'cluster.pl'
+            || $p->{argv}[1] eq "$root/perl/cluster.pl") && ($p->{cwd} eq $root || $p->{cwd} eq "$root/perl"))
+            : (manual_web_launch_match($p,$r) && $p->{cwd} eq $s->{launch_dir}
+                && $json->encode([@{$p->{argv}}[1..$#{$p->{argv}}]]) eq $json->encode($s->{launch_args})));
     return $p;
+}
+
+# Only readiness may span the documented Spider startup chdir. The caller
+# obtains $p from manual_process(), which validates the full launch contract.
+# Keep the literal cwd in manual_probe_identity() for signal/preflight checks.
+sub manual_readiness_identity {
+    my ($s, $p) = @_;
+    if (($s->{role}//'spider') eq 'spider') {
+        fail('manual readiness cwd outside launch contract')
+            unless $p->{cwd} eq $root || $p->{cwd} eq "$root/perl";
+        return manual_probe_identity({%$p, cwd => $root});
+    }
+    return manual_probe_identity($p);
 }
 
 sub manual_probe {
@@ -2959,19 +3665,21 @@ sub manual_probe {
     my $p = manual_process($s) or fail('manual process not running');
     my $probe = $s->{probe} or fail('manual probe required');
     my $known = {$p->{pid} => $p->{start}};
-    my $socket = require_listener('spider', $probe->{port}, $known);
-    probe_service('spider', $probe);
+    my $r = $s->{role}//'spider';
+    my $socket = require_listener($r, $probe->{port}, $known);
+    probe_service($r, $probe);
     my $after = manual_process($s);
     fail('manual process changed during probe') unless $after
-        && manual_probe_identity($after) eq manual_probe_identity($p) && require_listener('spider',
+        && manual_readiness_identity($s, $after) eq manual_readiness_identity($s, $p) && require_listener($r,
         $probe->{port}, $known) eq $socket;
 }
 
 sub manual_unit_safe {
     my ($s) = @_;
     return if $fixture;
-    my $v = unit_info('spider', $s->{unit_name});
-    fail('DXSpider systemd state changed during manual transaction')
+    my $r = $s->{role}//'spider';
+    my $v = unit_info($r, $s->{unit_name});
+    fail("$r systemd state changed during manual transaction")
         unless manual_companion_safe($v)
         && ($v->{LoadState}//'') eq $s->{unit_load}
         && ($s->{unit_load} eq 'not-found' || same($v->{unit_sha}, $s->{unit_sha}));
@@ -3031,7 +3739,7 @@ sub manual_stop {
         }
     }
     close $h;
-    fail('manual DXSpider did not stop after TERM');
+    fail('manual service did not stop after TERM');
 }
 
 sub manual_start {
@@ -3039,23 +3747,45 @@ sub manual_start {
     manual_guard();
     manual_unit_safe($s);
     return if manual_process($s);
-    fail('manual start requires actual active tree') unless -f "$root/perl/cluster.pl"
-        && !-l "$root/perl" && !-l "$root/perl/cluster.pl"
-        && (realpath("$root/perl")//'') eq "$root/perl";
-    if (!$fixture) {
-        my %u = map {$_ => unit_info($_)} qw(web admin);
-        require_no_unknown_writers(known_unit_processes(\%u), $root)
-    } else {
-        my %k;
-        for my $r (qw(web admin)) {
-            $k{$_->{pid}} = $_->{start} for fixture_pids($r)
-        }require_no_unknown_writers(\%k, $root)
+    my $r = $s->{role}//'spider';
+    my $cwd = $r eq 'spider'?"$root/perl":$s->{launch_dir};
+    my @args = $r eq 'spider'?('./cluster.pl'):@{$s->{launch_args}};
+    my $entry = $args[0] =~ m{^/}?$args[0]:"$cwd/$args[0]";
+    my $expected = $r eq 'spider'?"$root/perl/cluster.pl":$r eq 'web'?"$root/dxweb/app.pl":"$root/dxweb-admin/admin.pl";
+    fail('manual start requires actual active tree') unless -f $entry && (realpath($entry)//'') eq $expected
+        && (realpath($cwd)//'') eq $cwd;
+    my %env;
+    if ($r ne 'spider') {
+        my $path = "$work/manual-$r.env";
+        my @st = lstat($path);
+        fail('unsafe manual environment') unless @st && S_ISREG($st[2]) && $st[3]==1
+            && $st[4]==$> && !($st[2]&0077);
+        my $raw = read_file($path);
+        fail('manual environment changed') unless sha256_hex($raw) eq $s->{env_sha};
+        %env = map {split /=/,$_,2} split /\0/,$raw;
     }
+    my %k;
+    if (!$fixture) {
+        my %u = map {$_ => unit_info($_,transaction_unit_name($_))} @start;
+        %k = %{known_unit_processes(\%u)};
+    } else {
+        for my $other (@start) {
+            $k{$_->{pid}} = $_->{start} for fixture_pids($other);
+        }
+    }
+    for my $other (@start) {
+        next if $other eq $r;
+        my $v = $j->{services}{$other};
+        next unless ($v->{kind}//'') eq 'manual';
+        my $p = manual_process($v);
+        $k{$p->{pid}} = $p->{start} if $p;
+    }
+    require_no_unknown_writers(\%k, $root);
 
     # Parent records PID/start/boot before releasing a child to execute. If the
     # updater dies before the release, EOF makes the child exit without exec.
 
-    my $log = "$work/manual-spider.log";
+    my $log = "$work/manual-$r.log";
     sysopen my $out, $log, O_WRONLY|O_APPEND|O_CREAT|O_NOFOLLOW, 0600 or fail("manual log: $!");
     my @ls = stat($out);
     fail('unsafe manual log') unless @ls && S_ISREG($ls[2]) && $ls[3] == 1 && $ls[4] == $>
@@ -3086,11 +3816,16 @@ sub manual_start {
             die 'credentials' unless $> == $s->{uid} && $< == $s->{uid} && 0+$) == $s->{gid}
                 && 0+$( == $s->{gid};
             die 'supplementary groups' unless $json->encode(proc_groups($$)) eq $json->encode($s->{groups});
-            chdir("$root/perl") or die 'chdir';
-            %ENV = (PATH => '/usr/sbin:/usr/bin:/sbin:/bin', HOME => $s->{home}, USER => $s->{user},
-                LOGNAME => $s->{user}, LC_ALL => 'C');
+            chdir($cwd) or die 'chdir';
+            if ($r eq 'spider') {
+                %ENV = (PATH => '/usr/sbin:/usr/bin:/sbin:/bin', HOME => $s->{home}, USER => $s->{user},
+                    LOGNAME => $s->{user}, LC_ALL => 'C');
+            } else {
+                %ENV = %env;
+                umask(oct($s->{umask}));
+            }
             # All other descriptors, including the updater lock, close on exec.
-            exec {$s->{exe}} $s->{exe}, './cluster.pl' or die 'exec';
+            exec {$s->{exe}} $s->{exe}, @args or die 'exec';
         };
         print STDERR "manual launcher failed: $@\n";
         POSIX::_exit(127);
@@ -3116,7 +3851,7 @@ sub manual_start {
             inject('crash-manual-after-release');
             wait_for_readiness('manual service', sub {
                 my $current = manual_process($s) or fail('manual process exited before readiness');
-                return manual_probe_identity($current);
+                return manual_readiness_identity($s, $current);
             }, sub { manual_probe($s) }, 0);
             return;
         }
@@ -3145,19 +3880,70 @@ sub checked_unit {
 
 sub adapter_state {
     my ($r) = @_;
+    if ($j && ($j->{services}{$r}{kind}//'') eq 'idle') {
+        my $v = unit_info($r, transaction_unit_name($r));
+        fail("previously inactive service changed: $r") unless $v->{ok} && unit_stopped($v);
+        return 0;
+    }
     if (($j && ($j->{services}{$r}{kind}//'') eq 'manual')) {
         manual_unit_safe($j->{services}{$r});
         return manual_process($j->{services}{$r})?1:0
     }
     return scalar(fixture_pids($r))?1:0 if $fixture && !$systemd_fixture;
     my $v = checked_unit($r);
+    if (($j->{state}//'') eq 'ROLLING_BACK' && defined $readiness_deadline) {
+        my $end=monotonic_now()+5;
+        $end=$readiness_deadline if $readiness_deadline<$end;
+        while (!unit_stopped($v) && !($v->{confirmed} && ($v->{ActiveState}//'') eq 'active')
+            && ($v->{ActiveState}//'') =~ /\A(?:activating|deactivating|active)\z/ && monotonic_now()<$end) {
+            sleep .25; $v=checked_unit($r);
+        }
+    }
     return 0 if unit_stopped($v);
-    fail("unknown unit state $r") unless $v->{confirmed} && $v->{ActiveState} eq 'active';
+    unless ($v->{confirmed} && ($v->{ActiveState}//'') eq 'active') {
+        print STDERR "SERVICE STATE $r ".unit_state_details($v)."\n";
+        fail("unknown unit state $r");
+    }
     return 1;
+}
+
+sub unit_state_details {
+    my ($v)=@_;
+    return join(' ',map { $_.'='.($v->{$_}//'') }
+        qw(ActiveState SubState MainPID pid_start InvocationID ActiveEnterTimestampMonotonic Result confirmed));
+}
+
+# A failed candidate may be between systemd automatic restart attempts. Only
+# cancel a scheduled restart of the exact unchanged unit, with empty cgroup.
+# Deactivating units are allowed to finish. Never stop an unidentified process.
+sub rollback_unit_for_stop {
+    my ($r,$v)=@_;
+    return $v unless ($j->{state}//'') eq 'ROLLING_BACK';
+    my $end=monotonic_now()+10;
+    while (!unit_stopped($v)) {
+        return $v if ($v->{ActiveState}//'') eq 'active' && $v->{confirmed};
+        if (($v->{ActiveState}//'') eq 'activating' && ($v->{SubState}//'') eq 'auto-restart'
+            && defined($v->{MainPID}) && $v->{MainPID} eq '0' && !keys %{unit_members($v)}) {
+            print STDERR "ROLLBACK cancel scheduled restart $r ".unit_state_details($v)."\n";
+            run('timeout','90','systemctl','stop',transaction_unit_name($r));
+            $v=checked_unit($r);
+            fail("scheduled restart not cancelled $r") unless unit_stopped($v);
+            return $v;
+        }
+        last if monotonic_now()>=$end;
+        last unless ($v->{ActiveState}//'') =~ /\A(?:activating|deactivating|active)\z/;
+        sleep .25;
+        $v=checked_unit($r);
+    }
+    return $v;
 }
 
 sub adapter_stop {
     my ($r) = @_;
+    if ($j && ($j->{services}{$r}{kind}//'') eq 'idle') {
+        adapter_state($r);
+        return;
+    }
     if (($j && ($j->{services}{$r}{kind}//'') eq 'manual')) {
         manual_stop($j->{services}{$r});
         return
@@ -3180,6 +3966,7 @@ sub adapter_stop {
                 unless ($v->{ActiveState}//'') eq 'inactive' && unit_stopped($v)
         }
     }
+    $v=rollback_unit_for_stop($r,$v);
     return if unit_stopped($v);
     fail("unsafe active identity $r") if $v->{ActiveState} eq 'active' && !$v->{confirmed};
     fail("unsafe transition $r") unless $v->{ActiveState} eq 'active' && $v->{confirmed};
@@ -3200,7 +3987,7 @@ sub adapter_start {
         my $service = $j->{services}{$r};
         manual_start($service);
         my $p = manual_process($service) or fail('manual process disappeared after startup');
-        return manual_probe_identity($p);
+        return manual_readiness_identity($service, $p);
     }
     if ($fixture && !$systemd_fixture) {
         worker_start($r);
@@ -3233,7 +4020,29 @@ sub quiescent {
     require_no_unknown_writers({}, $root, "$tw/old", "$tw/candidate", "$tw/failed");
 }
 
+# An update or restore preserves the observed running state of every role.
+# Installation of a unit is not authorization to start it.
+sub service_desired {
+    my ($exists, $active) = @_;
+    return $exists && $active ? 1 : 0;
+}
+
+sub service_observation_key {
+    my ($view) = @_;
+    my %state;
+    for my $r (@start) {
+        my $o = $view->{roles}{$r};
+        my $v = $o->{unit_info};
+        $state{$r} = {state => $o->{state}, after => $o->{after}, unit => $o->{unit},
+            manual => $o->{manual} ? manual_probe_identity($o->{process}) : undef,
+            guard => $o->{manual_unit_guard}, unit_identity => $v ? unit_identity($v) : undef,
+            unit_sha => $v ? $v->{unit_sha} : undef, kill_mode => $v ? $v->{KillMode} : undef};
+    }
+    return $json->encode(\%state);
+}
+
 sub service_plan {
+    my ($observed_probes) = @_;
     my %s;
     if ($fixture && !$systemd_fixture) {
         my $cfg = $json->decode(read_file("$base/services.json"));
@@ -3245,7 +4054,7 @@ sub service_plan {
             $known{$_->{pid}} = $_->{start} for @p;
             my $active = @p?1:0;
             $s{$r} = {exists => $exists, initial => $active,
-                desired => $exists?($r eq 'spider'?$active:1):0}
+                desired => service_desired($exists, $active)}
         }
         if (-f "$base/manual-seed.json") {
             fail('manual fixture requires explicit launch directory')
@@ -3257,94 +4066,44 @@ sub service_plan {
         }
         require_no_unknown_writers(\%known, $root);
     } else {
-        my ($u, $blocks) = service_inventory();
-        fail(join('; ', @$blocks)) if @$blocks;
+        my $view = ui_services();
+        fail(join('; ', @{$view->{block}})) if @{$view->{block}};
         if ($approved_services) {
-            for my $r (@start) {
-                my $a = $approved_services->{roles}{$r};
-                my $v = $u->{$r};
-                fail("service selection changed: $r") unless ($a->{unit}//'') eq ($v->{name}//'');
-                if ($a->{unit_info}) {
-                    fail("service definition or identity changed: $r")
-                        unless same($a->{unit_info}{unit_sha}, $v->{unit_sha})
-                        && unit_identity($a->{unit_info}) eq unit_identity($v)
-                        && ($a->{unit_info}{KillMode}//'') eq ($v->{KillMode}//'');
-                } elsif ($a->{manual}) {
-                    my $g = $a->{manual_unit_guard};
-                    fail('manual companion unit changed') unless $g
-                        && ($v->{LoadState}//'') eq ($g->{load}//'')
-                        && ($v->{unit_sha}//'') eq ($g->{sha}//'')
-                        && unit_identity($v) eq $g->{identity};
-                } else {
-                    fail("service appeared: $r") unless ($v->{LoadState}//'') eq 'not-found';
-                }
-            }
+            fail('service state or identity changed since confirmation; review again')
+                unless service_observation_key($view) eq service_observation_key($approved_services);
         }
-        my $probes = read_probes();
-        my $known = known_unit_processes($u);
-        my @manual;
-        for my $q (unknown_writers($known, $root)) {
-            my $p = proc_info($q->[0]) or fail('process inventory changed; repeat preflight');
-            if (manual_launch_match($p)) {
-                push @manual, $p
-            } else {
-                fail('unmanaged process references installation; leave directory or stop independently: '.$p->{pid})
-            }
-        }
-        fail('multiple manual DXSpider candidates') if @manual>1;
-        if ($approved_services) {
-            my $a = $approved_services->{roles}{spider};
-            fail('manual service changed after approval')
-                unless ($a->{manual}?1:0) == scalar(@manual)
-                && (!@manual || manual_probe_identity($a->{process}) eq manual_probe_identity($manual[0]));
-        }
+        my $probes = $observed_probes // $approved_probes // read_probes();
         for my $r (@stop) {
-            my $v = $u->{$r};
-            my $exists = ($v->{LoadState}//'') eq 'loaded';
-            my $active = $exists && ($v->{ActiveState}//'') eq 'active';
-            my $desired = $exists && ($r ne 'spider' || $active);
-            # The manual branch uses the same quiescent companion policy as
-            # discovery, preflight and the lifecycle adapters. A failed unit
-            # is not a failed manual daemon. Never relax other unit roles.
-            if ($r eq 'spider' && @manual) {
-                fail('manual and systemd DXSpider conflict or unsafe companion')
-                    unless manual_companion_safe($v);
-            } else {
-                if ($exists) {
-                    my $problem = unit_definition_error($v, $r);
-                    fail("unsafe unit state $r: $problem") if length $problem;
-                }
-                fail("unsafe unit state $r") unless $v->{ok} && ((!$exists
-                    && ($v->{LoadState}//'') eq 'not-found' && unit_stopped($v)) || ($exists
-                    && unit_definition_ok($v, $r) && (($active && $v->{confirmed})
-                    || (($v->{ActiveState}//'') eq 'inactive' && unit_stopped($v)))));
+            my $o = $view->{roles}{$r};
+            if ($o->{manual}) {
+                fail("manual functional probe required for $r") unless $probes->{$r};
+                local $manual_launch_dir = "$root/perl";
+                $s{$r} = manual_contract($o->{process}, $probes->{$r}, $r);
+                $s{$r}{unit_load} = $o->{manual_unit_guard}{load};
+                $s{$r}{unit_name} = $o->{unit};
+                $s{$r}{unit_sha} = $o->{manual_unit_guard}{sha};
+                next;
             }
-            if ($r eq 'spider' && ($j->{normalize_update} || $j->{normalize_restore}) && $exists) {
+            my $v = $o->{unit_info};
+            if (!$v) {
+                $s{$r} = {exists => 0, initial => 0, desired => 0};
+                next;
+            }
+            my $active = !$o->{inactive};
+            if ($r eq 'spider' && $active && ($j->{normalize_update} || $j->{normalize_restore})) {
                 my $id = identity_unit($v);
                 fail('DXSpider service account changed since identity confirmation') unless $id
                     && $id->[0] == $owner && $id->[1] == $group;
             }
-            if ($r eq 'spider' && @manual) {
-                fail('manual and systemd DXSpider conflict') if $active;
-                fail('manual functional probe required') unless $probes->{$r};
-                $s{$r} = manual_contract($manual[0], $probes->{$r});
-                $s{$r}{unit_load} = $v->{LoadState};
-                $s{$r}{unit_name} = $v->{name};
-                $s{$r}{unit_sha} = $v->{unit_sha};
-                next
+            if ($active) {
+                fail("functional probe required for $r") unless $probes->{$r};
+                probe_unit($r, $probes->{$r}, $v);
             }
-
-            if ($exists) {
-                my $problem = unit_stop_error($v, $r);
-                fail("$r: $problem") if length $problem;
-            }
-            fail("confirmed functional probe required for $r") if ($active || $desired)
-                && !$probes->{$r};
-            probe_unit($r, $probes->{$r}, $v) if $active;
-            $s{$r} = {exists => $exists?1:0, initial => $active?1:0, desired => $desired?1:0,
-                unit_name => $v->{name}, unit_sha => $v->{unit_sha}, initial_pid => $v->{MainPID},
-                initial_start => $v->{pid_start}, initial_identity => unit_identity($v),
-                kill_mode => $v->{KillMode}, probe => $probes->{$r}};
+            $s{$r} = {exists => 1, initial => $active?1:0, desired => $active?1:0,
+                kind => $active?'systemd':'idle', unit_name => $v->{name}, unit_sha => $v->{unit_sha},
+                initial_pid => $v->{MainPID}, initial_start => $v->{pid_start},
+                initial_identity => unit_identity($v), kill_mode => $v->{KillMode},
+                probe => $probes->{$r}};
         }
     }
     return \%s;
@@ -3358,8 +4117,8 @@ sub prepare {
     fail('existing journal; inspect/recover/archive; do not overwrite')
         if exists_path("$work/journal.json");
     my @urls = source_urls();
-    my $primary = remote_head($urls[0], $branch);
-    if (revision_status($root, $primary, undef) eq 'UP_TO_DATE') {
+    my $primary = $normalize_update ? undef : remote_head($urls[0], $branch);
+    if (!$normalize_update && (eval { revision_status($root, $primary, undef) } // '') eq 'UP_TO_DATE') {
         print "UP_TO_DATE $primary branch=$branch; no clone, copy or service actions; local files unchanged\n";
         return
     }no_mounts($root);
@@ -3372,22 +4131,30 @@ sub prepare {
         && !-l "$root/local/DXVars.pm";
     if ($normalize_update) { normalization_preflight($root, $backup); }
     else { owner_tree_preflight($root); }
-    my $dirty = local_changes($root);
+    my $dirty = installed_git_changes($root);
     if (length($dirty)) {
         print "LOCAL CHANGES outside persistence: ",
             $dirty eq 'NO_GIT'?'not a Git checkout':$json->encode([split /\0/, $dirty]), "\n";
-        fail('explicit --accept-local-changes required; original retained') unless $allow_dirty
+        fail('explicit --accept-local-changes required; local program changes will not migrate') unless $allow_dirty
     }
     capacity(1);
     $j = {version => 1, root => $root, fixture => $fixture?1:0,
         systemd_fixture => $systemd_fixture?1:0,
         branch => $branch, old_id => ident($root), backup => $backup?1:0, reserve => $reserve,
-        dirty_sha => local_fingerprint($root, $dirty), owner => $owner, group => $group};
+        source_policy => 'retain-original', owner => $owner, group => $group};
     $j->{home_layout} = 1 if $home_fs;
+    $j->{cleanup_policy} = 1 unless $fixture;
     $j->{normalize_update} = 1 if $normalize_update;
+    if (!$normalize_update && $dirty !~ /\A(?:NO_GIT|UNREADABLE_GIT)\z/) {
+        my $fingerprint = eval { local_fingerprint($root, $dirty) };
+        $j->{dirty_sha} = $fingerprint if defined $fingerprint;
+    }
     checkpoint('PLANNED');
     stage_git();
     capacity(0);
+    if (!$fixture || -f (tree_work()."/candidate/perl/DXVars.pm.issue")) {
+        $j->{dxvars_plan}=dxvars_plan($root,tree_work()."/candidate");
+    }
     checkpoint('STAGED');
     print "STAGED $j->{head} $j->{remote}\nWORKSPACE $work\n";
 }
@@ -3461,10 +4228,12 @@ sub verify_started {
                 fail("unexpected service state $r") unless $active == $s->{$policy};
                 next unless $active;
                 $ids{$r} = ($s->{kind}//'') eq 'manual'
-                    ? manual_probe_identity(manual_process($s))
+                    ? manual_readiness_identity($s, manual_process($s))
                     : unit_identity(checked_unit($r));
-                fail("service restarted since startup $r") if defined($started->{$r})
-                    && $started->{$r} ne $ids{$r};
+                if (defined($started->{$r}) && $started->{$r} ne $ids{$r}) {
+                    print STDERR "SERVICE IDENTITY $r startup=$started->{$r} observed=$ids{$r}\n";
+                    fail("service restarted since startup $r");
+                }
             }
             return $json->encode(\%ids);
         };
@@ -3539,6 +4308,334 @@ sub restore_policy {
     verify_started($policy, \%started);
 }
 
+# The issue file is the contract of the staged commit. Only simple, flat
+# configuration assignments are merged; never guess at arbitrary Perl code.
+# Quoted strings and qw lists are consumed as tokens, not as source lines.
+# Inspect references without evaluating the Perl configuration. Single-quoted
+# strings and qw lists are literal; reject computed interpolation explicitly.
+sub dxvars_value_refs {
+    my ($value,$label)=@_;
+    my %refs;
+    my $name=qr/[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*/;
+    while ($value =~ /('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|qw\s*\([^()]*\)|[\$\@%]$name)/gs) {
+        my $token=$1;
+        next if $token =~ /\A(?:'|qw\b)/;
+        if ($token =~ /\A"/) {
+            $token=substr($token,1,-1);
+            $token =~ s/\\.//gs;
+            $token =~ s/([\$\@])\{($name)\}/$1$2/g;
+            fail("DXVars $label: computed interpolation requires manual review")
+                if $token =~ /[\$\@]\{|[\$\@]$name(?:->|\[|\{)/;
+            while ($token =~ /([\$\@]$name)/g) {my $k=$1;$k =~ s/^([\$\@%])main::/$1/;$refs{$k}=1;}
+        } else { $token =~ s/^([\$\@%])main::/$1/;$refs{$token}=1; }
+    }
+    return \%refs;
+}
+
+sub dxvars_parse {
+    my ($text, $label) = @_;
+    my (%assign,%declared); my (@comments,@declarations); my $end; my $pos=0;
+    my $name=qr/[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*/;
+    my $var=qr/[\$\@%]$name/;
+    my $sq=qr/'(?:\\.|[^'\\])*'/s;
+    my $dq=qr/"(?:\\.|[^"\\])*"/s;
+    my $qw=qr/qw\s*\([^()]*\)/s;
+    my $atom=qr/(?:$sq|$dq|$qw|[+-]?\d+(?:\.\d+)?|undef\b|$var)/;
+    my $rhs=qr/(?:$atom|\(\s*(?:$atom\s*(?:(?:,|=>)\s*$atom\s*)*,?\s*)?\))/s;
+    pos($text)=0;
+    while (pos($text)<length($text)) {
+        while ($text =~ /\G(?:\s+|(\#[^\n]*))/gc) {push @comments,$1 if defined $1;}
+        last if pos($text)==length($text);
+        $pos=pos($text);
+        fail("DXVars $label: statements after final true value") if defined $end;
+        if ($text =~ /\Gpackage\s+main\s*;/gc) {next;}
+        if ($text =~ /\G(use\s+vars\s+$qw\s*;)/gc) {push @declarations,$1;next;}
+        if ($text =~ /\G(our\s+($var)\s*;)/gc) {
+            push @declarations,$1;my $k=$2;$k =~ s{^([\$\@%])main::}{$1};$declared{$k}=1;next;
+        }
+        if ($text =~ /\G1\s*;/gc) {$end=$pos;next;}
+        if ($text =~ /\G((?:our\s+)?($var)\s*=\s*($rhs)\s*;)/gc) {
+            my ($statement,$key,$value)=($1,$2,$3);
+            $key =~ s/^([\$\@%])main::/$1/;
+            fail("DXVars $label: duplicate assignment $key") if exists $assign{$key};
+            $assign{$key}={statement=>$statement,value=>$value,offset=>$pos,refs=>dxvars_value_refs($value,$label)};
+            next;
+        }
+        # Unknown statements may assign variables indirectly: do not guess.
+        fail("DXVars $label: unsupported Perl configuration near line ".(1+(substr($text,0,$pos)=~tr/\n/\n/)).'; manual review required');
+    }
+    fail("DXVars $label: missing final 1;") unless defined $end;
+    return {assign=>\%assign,declared=>\%declared,end=>$end,comments=>\@comments,declarations=>\@declarations};
+}
+
+sub dxvars_merge_text {
+    my ($current,$issue)=@_;
+    my $t=dxvars_parse($issue,'template');
+    my $c=dxvars_parse($current,'current');
+    my (@add,@custom,%replace,%before);
+    my @tk=sort {$t->{assign}{$a}{offset}<=>$t->{assign}{$b}{offset}} keys %{$t->{assign}};
+    my @ck=sort {$c->{assign}{$a}{offset}<=>$c->{assign}{$b}{offset}} keys %{$c->{assign}};
+    for my $key (@tk) {
+        my $ta=$t->{assign}{$key};
+        if (my $ca=$c->{assign}{$key}) {
+            # Keep the original RHS byte-for-byte, but retain declarations
+            # introduced by the target template.
+            my $statement=$ca->{statement};
+            $statement="our $statement" if $ta->{statement}=~/\Aour\s/ && $statement!~/\Aour\s/;
+            $replace{$key}=$statement;
+            next;
+        }
+        fail("DXVars missing required site identity $key; manual review required")
+            if $key =~ /\A\$(?:mycall|myalias|myname|root)\z/;
+        my $statement=$ta->{statement};
+        if ($key =~ /\A\$(?:myemail|mylocator|myqth)\z/) {$statement=($statement=~/\Aour\s/?'our ':'')."$key = '';";}
+        if ($key =~ /\A\$(?:mylatitude|mylongitude)\z/) {$statement=($statement=~/\Aour\s/?'our ':'')."$key = undef;";}
+        for my $existing (values %{$c->{assign}}) {
+            fail("DXVars existing value depends on missing $key; manual review required") if $existing->{refs}{$key};
+        }
+        push @add,$key;$replace{$key}=$statement;
+    }
+    # Anchor site-only settings before their next surviving assignment,
+    # preserving their original relative order where possible.
+    my $anchor='';
+    for my $key (reverse @ck) {
+        if (exists $t->{assign}{$key}) {$anchor=$key;next;}
+        unshift @custom,$key;
+        unshift @{$before{$anchor}},$c->{assign}{$key}{statement};
+    }
+    my $merged=$issue;
+    for my $key (reverse @tk) {
+        my $ta=$t->{assign}{$key};
+        my $prefix=$before{$key}?join("\n",@{$before{$key}})."\n":'';
+        substr($merged,$ta->{offset},length($ta->{statement}),$prefix.$replace{$key});
+    }
+    # Preserve legacy declarations, and old comments not already present in
+    # the target. Keep them separate from target documentation; never treat
+    # a hash inside a quoted value as a comment.
+    my $intermediate=dxvars_parse($merged,'reconstructed template');
+    my %seen_decl=map {$_=>1} @{$intermediate->{declarations}};
+    my @decl=grep {!$seen_decl{$_}++} @{$c->{declarations}};
+    if (@decl) {
+        my $at=@tk?$intermediate->{assign}{$tk[0]}{offset}:$intermediate->{end};
+        for my $entry (values %{$intermediate->{assign}}) {$at=$entry->{offset} if $entry->{offset}<$at;}
+        substr($merged,$at,0,join("\n",@decl)."\n");
+    }
+    $intermediate=dxvars_parse($merged,'reconstructed declarations');
+    my $marker='# Preserved site configuration and comments (DXSpider Manager)';
+    my %seen_comment=map {$_=>1} @{$intermediate->{comments}};
+    my @comments=grep {$_ ne $marker && !$seen_comment{$_}++} @{$c->{comments}};
+    my @tail=(@{$before{''}//[]},@comments);
+    if (@tail) {substr($merged,$intermediate->{end},0,"\n$marker\n".join("\n",@tail)."\n\n");}
+    my $check=dxvars_parse($merged,'reconstructed');
+    for my $key (@ck) {
+        my $old=$c->{assign}{$key};my $new=$check->{assign}{$key};
+        fail("DXVars existing value changed $key") unless $new && $new->{value} eq $old->{value};
+        for my $ref (keys %{$old->{refs}}) {
+            next unless exists $c->{assign}{$ref};
+            my $was=$c->{assign}{$ref}{offset}<$old->{offset};
+            my $now=$check->{assign}{$ref}{offset}<$new->{offset};
+            fail("DXVars reconstruction changes assignment dependency $key -> $ref; manual review required") if $was != $now;
+        }
+    }
+    for my $key (@add) {
+        my $new=$check->{assign}{$key};
+        for my $ref (keys %{$new->{refs}}) {
+            next unless exists $t->{assign}{$ref};
+            fail("DXVars target default dependency changed $key -> $ref; manual review required")
+                if ($t->{assign}{$ref}{offset}<$t->{assign}{$key}{offset}) != ($check->{assign}{$ref}{offset}<$new->{offset});
+        }
+    }
+    return {text=>$merged,added=>\@add,preserved=>scalar(@ck),custom=>\@custom,rebuilt=>1};
+}
+
+sub dxvars_read_config {
+    my ($path)=@_;
+    my @st=lstat($path);
+    fail('missing or unsafe DXVars configuration file') unless @st && S_ISREG($st[2]) && $st[3]==1
+        && $st[7]<=1048576 && (realpath($path)//'') eq $path;
+    my $text=read_file($path);
+    fail('DXVars file changed during read') unless length($text)==$st[7];
+    return $text;
+}
+
+sub dxvars_plan {
+    my ($source,$candidate)=@_;
+    my $old=dxvars_read_config("$source/local/DXVars.pm");
+    my $issue=dxvars_read_config("$candidate/perl/DXVars.pm.issue");
+    my $m=dxvars_merge_text($old,$issue);
+    delete $m->{text};
+    $m->{source_sha}=sha256_hex($old);
+    $m->{issue_sha}=sha256_hex($issue);
+    return $m;
+}
+
+sub dxvars_compile_text {
+    my ($text)=@_;
+    # -c executes BEGIN/use. Only the restricted grammar is accepted; compile
+    # from a private pipe as a non-root account, including root-owned sites.
+    # No config file, credentials or compiler diagnostics are published.
+    pipe(my $rd,my $wr) or fail('DXVars syntax worker pipe');
+    my $pid=fork(); fail('DXVars syntax worker fork') unless defined $pid;
+    if (!$pid) {
+        close $wr;
+        if ($>==0) {
+            my @pw=getpwnam('nobody');
+            POSIX::_exit(125) unless @pw && $pw[2]>0 && $pw[3]>0;
+            $)="$pw[3] $pw[3]"; $(=$pw[3];
+            POSIX::_exit(125) unless POSIX::setgid($pw[3])==0 && POSIX::setuid($pw[2])==0;
+            my $status=read_file('/proc/self/status');
+            POSIX::_exit(125) unless $status =~ /^Uid:\s+$pw[2]\s+$pw[2]\s+$pw[2]\s+$pw[2]\s*$/m
+                && $status =~ /^CapEff:\s+0+\s*$/m && $status =~ /^CapPrm:\s+0+\s*$/m;
+        }
+        chdir '/' or POSIX::_exit(125);
+        open STDIN,'<&',$rd or POSIX::_exit(125);close $rd;
+        open STDOUT,'>','/dev/null' or POSIX::_exit(125);
+        open STDERR,'>&',\*STDOUT or POSIX::_exit(125);
+        exec 'timeout','15',$^X,'-c','-' or POSIX::_exit(127);
+    }
+    close $rd;
+    my ($written,$closed);
+    {local $SIG{PIPE}='IGNORE';binmode $wr;$written=print {$wr} $text;$closed=close $wr;}
+    my $waited=waitpid($pid,0);my $status=$?;
+    fail('candidate DXVars Perl syntax check failed (review configuration)') unless $written && $closed && $waited==$pid && $status==0;
+    return 1;
+}
+
+sub dxvars_candidate_normalize {
+    my ($tree,$expected)=@_;
+    return owner_file_call(sub {dxvars_candidate_normalize($tree,$expected)},1) if !$fs_child && $owner;
+    my $file="$tree/local/DXVars.pm"; my $issue="$tree/perl/DXVars.pm.issue";
+    my $before=dxvars_read_config($file);
+    my $template=dxvars_read_config($issue);
+    my $m=dxvars_merge_text($before,$template);
+    fail('DXVars source or target template changed after preflight') if $expected &&
+        (!same(sha256_hex($before),$expected->{source_sha}) || !same(sha256_hex($template),$expected->{issue_sha}));
+    dxvars_compile_text($m->{text});
+    my @st=lstat($file);
+    if ($before ne $m->{text}) {
+        # Only the isolated candidate is writable. Keep its inode and metadata
+        # (ACL, xattrs, mode), and refuse hardlinks/symlinks above.
+        sysopen my $h,$file,O_WRONLY|O_NOFOLLOW or fail('open candidate DXVars for update');
+        my @opened=stat($h);
+        fail('candidate DXVars identity changed before write') unless @opened && @st && $opened[0]==$st[0]
+            && $opened[1]==$st[1] && $opened[3]==1 && S_ISREG($opened[2]);
+        truncate($h,0) or fail('truncate candidate DXVars');
+        binmode $h; print {$h} $m->{text} or fail('write candidate DXVars');
+        $h->flush && $h->sync or fail('sync candidate DXVars');
+        close $h or fail('close candidate DXVars');
+        fail('candidate DXVars write verification failed') unless read_file($file) eq $m->{text};
+    }
+    fail('candidate DXVars changed during validation') unless dxvars_read_config($file) eq $m->{text};
+    $m->{candidate_sha}=sha256_hex($m->{text});
+    delete $m->{text};return $m;
+}
+
+# Recovery is intentionally separate from candidate modification: save the
+# exact original configuration in the retained transaction, then replace the
+# live configuration atomically, only while all writers are stopped.
+sub dxvars_recovery_prepare {
+    my ($tree,$saved)=@_;
+    return owner_file_call(sub {dxvars_recovery_prepare($tree,$saved)},1) if !$fs_child && $owner;
+    my $file="$tree/local/DXVars.pm";
+    my $old=dxvars_read_config($file);
+    my $issue=dxvars_read_config("$tree/perl/DXVars.pm.issue");
+    my $m=dxvars_merge_text($old,$issue);
+    dxvars_compile_text($m->{text});
+    my $plan={before=>sha256_hex($old),after=>sha256_hex($m->{text}),issue=>sha256_hex($issue),added=>$m->{added}};
+    if ($old ne $m->{text}) {
+        if (exists_path($saved)) {
+            fail('recovery DXVars original copy differs') unless dxvars_read_config($saved) eq $old;
+        } else {
+            atomic_write($saved,$old);
+        }
+        fail('recovery DXVars original copy verification failed') unless dxvars_read_config($saved) eq $old;
+    }
+    return $plan;
+}
+
+sub dxvars_recovery_apply {
+    my ($tree,$saved,$plan)=@_;
+    return owner_file_call(sub {dxvars_recovery_apply($tree,$saved,$plan)},1) if !$fs_child && $owner;
+    my $file="$tree/local/DXVars.pm";
+    my $current=dxvars_read_config($file);
+    my $issue=dxvars_read_config("$tree/perl/DXVars.pm.issue");
+    fail('recovery template changed') unless sha256_hex($issue) eq $plan->{issue};
+    if ($plan->{before} eq $plan->{after}) {
+        fail('recovery DXVars changed') unless sha256_hex($current) eq $plan->{before};
+        dxvars_compile_text($current);
+        return 1;
+    }
+    my $original=dxvars_read_config($saved);
+    fail('recovery DXVars original copy changed') unless sha256_hex($original) eq $plan->{before};
+    my $m=dxvars_merge_text($original,$issue);
+    fail('recovery DXVars reconstruction changed') unless sha256_hex($m->{text}) eq $plan->{after};
+    dxvars_compile_text($m->{text});
+    return 1 if sha256_hex($current) eq $plan->{after}; # interrupted after rename
+    fail('recovery DXVars changed outside transaction') unless sha256_hex($current) eq $plan->{before};
+    require File::Temp;
+    my ($fh,$tmp)=File::Temp::tempfile('.dxvars-recovery-XXXXXXXX',DIR=>dirname($file),UNLINK=>0);
+    close $fh or fail('close recovery temporary file');
+    my $ok=eval {
+        # Preserve Unix metadata (including ACLs/xattrs) on the replacement.
+        run('cp','--preserve=all','--',$file,$tmp);
+        sysopen my $h,$tmp,O_WRONLY|O_NOFOLLOW or fail('open recovery temporary configuration');
+        truncate($h,0) or fail('truncate recovery temporary configuration');
+        binmode $h; print {$h} $m->{text} or fail('write recovery configuration');
+        $h->flush && $h->sync or fail('sync recovery configuration');
+        close $h or fail('close recovery configuration');
+        fail('recovery temporary verification failed') unless dxvars_read_config($tmp) eq $m->{text};
+        fail('recovery DXVars changed before replacement') unless dxvars_read_config($file) eq $current;
+        rename($tmp,$file) or fail('activate recovered configuration');
+        sync_dir(dirname($file));
+        fail('recovery DXVars verification failed') unless dxvars_read_config($file) eq $m->{text};
+        1;
+    };
+    my $e=$@; unlink($tmp) if -f $tmp && !-l $tmp;
+    die $e unless $ok;
+    return 1;
+}
+
+sub dxvars_recover_tree {
+    my ($tw)=@_;
+    return if ($j->{operation}//'update') eq 'backup';
+    return if $fixture && !-f "$root/perl/DXVars.pm.issue";
+    # A retry may find the original tree already active but not functional.
+    # Stop exact associated services (including pending restarts) before edits.
+    for my $r (@stop) {
+        next unless $j->{services}{$r}{exists};
+        adapter_stop($r);
+    }
+    quiescent(); no_mounts($root);
+    fail('recovery tree identity changed') unless same(ident($root),$j->{old_id});
+    my $saved="$tw/recovery-DXVars.pm.original";
+    unless ($j->{recovery_dxvars}) {
+        $j->{recovery_dxvars}=dxvars_recovery_prepare($root,$saved);
+        checkpoint('ROLLING_BACK');
+    }
+    ui_event('Rebuilding recovered DXVars.pm from its own template');
+    dxvars_recovery_apply($root,$saved,$j->{recovery_dxvars});
+    $j->{recovery_dxvars_verified}=1;
+    checkpoint('ROLLING_BACK');
+    print 'RECOVERY DXVARS added='.join(',',@{$j->{recovery_dxvars}{added}})."\n";
+    ui_event('[ OK ] Recovered DXVars.pm rebuilt and verified');
+}
+
+# A historical source is checked before rebuilding its isolated copy. The
+# original restore digest remains recorded; the candidate digest is separate.
+sub dxvars_restore_candidate {
+    my ($candidate)=@_;
+    return if $fixture && !-f "$candidate/perl/DXVars.pm.issue";
+    my $other=manifest($candidate,':without-dxvars',@persistent);
+    ui_event('Rebuilding restored DXVars.pm from its own template');
+    my $m=dxvars_candidate_normalize($candidate);
+    fail('restore data outside DXVars changed') unless manifest($candidate,':without-dxvars',@persistent) eq $other;
+    $j->{dxvars_candidate_sha}=$m->{candidate_sha};
+    $j->{dxvars_added}=$m->{added};
+    $j->{restore_candidate_sha}=manifest($candidate,'.');
+    ui_event('[ OK ] Restored DXVars.pm rebuilt and verified; '.scalar(@{$m->{added}}).' new defaults');
+}
+
+
 sub activate {
     fail('production activation disabled') unless $fixture || LIVE_ENABLED;
     my $tw = tree_work();
@@ -3548,8 +4645,8 @@ sub activate {
     fail('not staged') unless $j->{state} eq 'STAGED';
     fail('source replaced') unless same(ident($root), $j->{old_id});
     fail('candidate replaced') unless same(ident("$tw/candidate"), $j->{new_id});
-    fail('local changes changed after plan') unless local_fingerprint($root,
-        local_changes($root)) eq $j->{dirty_sha};
+    fail('local changes changed after confirmation; review and prepare again') if defined($j->{dirty_sha})
+        && local_fingerprint($root, installed_git_changes($root)) ne $j->{dirty_sha};
     if (($j->{operation}//'update') eq 'restore') {
         restore_candidate_check();
     } else {
@@ -3558,17 +4655,8 @@ sub activate {
         });
         fail('staged Git version metadata changed')
         unless $json->encode(version_identity("$tw/candidate")) eq $json->encode($j->{git_version_metadata});
-        fail('stale remote HEAD; prepare again') unless same(remote_head($j->{remote}, $j->{branch}),
-        $j->{head});
-        if ($j->{git_version_metadata}) {
-            my @tags = version_tag_refs($j->{remote});
-            fail('remote version tags changed; prepare again')
-            unless same(sha256_hex($json->encode(\@tags)), $j->{git_version_remote_sha});
-        }
-        if ($j->{remote} ne $j->{primary_url}) {
-            my $p = remote_head($j->{primary_url}, $j->{branch});
-            fail('mirror differs from primary now reachable') if defined($p) && $p ne $j->{head}
-        }
+        # The operator approved this immutable commit and its local version tags.
+        # A subsequent upstream advance does not invalidate the staged checkout.
     }
     $backup = $j->{backup};
     $reserve = $j->{reserve};
@@ -3576,11 +4664,18 @@ sub activate {
     configure_tmp();
     capacity(0);
     fail('required DXSpider runtime modules missing') if !$fixture && !runtime_modules();
+    if (($j->{operation}//'update') eq 'update' && (!$fixture || -f "$tw/candidate/perl/DXVars.pm.issue")) {
+        my $plan=dxvars_plan($root,"$tw/candidate");
+        fail('DXVars configuration changed after staging; prepare again') if $j->{dxvars_plan}
+            && $json->encode($plan) ne $json->encode($j->{dxvars_plan});
+        $j->{dxvars_plan}=$plan;
+    }
     $j->{services} = service_plan();
+    save_manual_environments();
     ui_event('Stopping services in dependency order');
     checkpoint('STOPPING');
     for my $r (@stop) {
-        next unless $j->{services}{$r}{exists};
+        next unless $j->{services}{$r}{initial};
         $j->{intent} = "stop:$r";
         checkpoint('STOPPING');
         inject("stop-$r");
@@ -3592,7 +4687,7 @@ sub activate {
     }quiescent();
     no_mounts($root);
     no_mounts("$tw/candidate");
-    if ($normalize || $j->{normalize_restore}) { normalization_preflight($root, $j->{backup}); }
+    if ($normalize || $j->{normalize_restore}) { normalization_preflight($root, $j->{backup}, 1); }
     else { owner_tree_preflight($root); }
     checkpoint('QUIESCENT');
     inject('crash-quiescent');
@@ -3602,7 +4697,7 @@ sub activate {
     if (($j->{operation}//'update') eq 'restore') {
         restore_candidate_check();
         $j->{persist_sha} = manifest($candidate, @persistent);
-        ui_event('Using the selected historical data; current tree will be retained');
+        ui_event('Using the selected historical data; current tree retained until commit');
     } else {
         ui_event("Copying and verifying the six persistent directories");
         if ($normalize) {
@@ -3615,6 +4710,19 @@ sub activate {
             $j->{persist_sha} = manifest($candidate, @persistent);
         } else {
             $j->{persist_sha} = copy_persistent($root, $candidate);
+        }
+        if (!$fixture || -f "$candidate/perl/DXVars.pm.issue") {
+            $j->{source_persist_sha} //= $j->{persist_sha};
+            ui_event('Rebuilding DXVars.pm from target template');
+            my $other=manifest($candidate,':without-dxvars',@persistent);
+            my $m=dxvars_candidate_normalize($candidate,$j->{dxvars_plan});
+            fail('persistent data outside DXVars changed during compatibility check')
+                unless manifest($candidate,':without-dxvars',@persistent) eq $other;
+            $j->{dxvars_candidate_sha}=$m->{candidate_sha};
+            $j->{dxvars_added}=$m->{added};
+            $j->{persist_sha}=manifest($candidate,@persistent);
+            print 'DXVARS preserved='.$m->{preserved}.' added='.join(',',@{$m->{added}})."\n";
+            ui_event('[ OK ] DXVars.pm rebuilt and verified; '.scalar(@{$m->{added}}).' new defaults, '.scalar(@{$m->{custom}}).' site-specific assignments');
         }
     }
     quiescent();
@@ -3649,15 +4757,29 @@ sub activate {
     if ($backup) {
         my $b = backup_sizes($root, 1);
         my ($mb, $mn) = capacity_margin($b->{bytes}, $b->{inodes});
-        capacity_check($b->{bytes}+$mb, $b->{inodes}+$mn, 1);
+        capacity_check($b->{bytes}+$mb, $b->{inodes}+$mn, 1) if $fixture;
         ui_event('Creating additional backup');
         checkpoint('BACKING_UP');
-        $j->{backup_sha} = owner_file_call(sub {
-            mkdir("$tw/backup", 0700) or fail('backup mkdir');
-            return copy_backup($root, "$tw/backup/spider");
-        });
+        if ($fixture) {
+            $j->{backup_sha} = owner_file_call(sub {
+                mkdir("$tw/backup", 0700) or fail('backup mkdir');
+                return copy_backup($root, "$tw/backup/spider");
+            });
+            sync_tree("$tw/backup");
+        } else {
+            my $base = sysop_backup_base();
+            my $name = backup_zip_name(zip_revision($root));
+            $j->{backup_path} = "$base/$name";
+            $j->{backup_format} = 'zip-pax-v1';
+            checkpoint('BACKING_UP');
+            my $z = external_backup_zip($base,$name);
+            $j->{backup_sha} = $z->{sha};
+            $j->{backup_meta_sha} = $z->{meta_sha};
+            $j->{backup_created} = $z->{created};
+            checkpoint('BACKING_UP');
+            ui_event("Additional backup: $j->{backup_path}");
+        }
         $j->{backup_excluded_contents} = [@backup_empty];
-        sync_tree("$tw/backup");
     }
     $j->{old_sha} = manifest($root, '.');
     $j->{new_sha} = manifest($candidate, '.');
@@ -3708,15 +4830,116 @@ sub activate {
     sync_tree($root);
     checkpoint('COMMITTED');
     inject('committed');
-    print "COMMITTED $j->{head}; original retained at $tw/old\n";
+    cleanup_committed_old();
+    print "COMMITTED $j->{head}; original ", ($j->{cleanup_status}//'') eq 'DONE'?'removed':"retained at $tw/old", "\n";
 }
 
+# Cleanup is a separate, retryable post-commit phase. Never change COMMITTED
+# into a rollback state because a deletion failed. Persist intent before rm.
+sub cleanup_committed_old {
+    return 1 unless $j->{cleanup_policy} && $j->{state} eq 'COMMITTED';
+    return 1 if ($j->{cleanup_status}//'') eq 'DONE';
+    return 0 unless LIVE_ENABLED;
+    my $tw = tree_work();
+    my $old = "$tw/old";
+    my $ok = eval {
+        fail('pending reconciliation') if ($j->{reconciliation}{status}//'') eq 'REVIEW_REQUIRED';
+        fail('active identity changed') unless same(ident($root),$j->{new_id});
+        fail('active and old identities overlap') if same($j->{new_id},$j->{old_id});
+        if ($j->{backup}) {
+            my $path = $j->{backup_path} // fail('missing external backup path');
+            my $base = sysop_backup_base();
+            if (($j->{backup_format}//'') eq 'zip-pax-v1') {
+                fail('invalid external ZIP path') unless dirname($path) eq $base && manager_zip_name(basename($path));
+                zip_verify_point({path=>$path,sha=>$j->{backup_sha},meta_sha=>$j->{backup_meta_sha}},undef,1);
+            } else {
+                fail('invalid external backup path') unless $path =~ m{^\Q$base\E/spider-\d{8}-\d{6}-[0-9a-f]{12}/spider$};
+                owner_file_call(sub { verify_restore_point({path=>$path,kind=>'backup',sha=>$j->{backup_sha}}); return 1; },1);
+            }
+        }
+        my $parent_id = ident($tw) // fail('cleanup parent missing');
+        my $old_id = ident($old); # only ENOENT means absent; never swallow EACCES
+        if (defined $old_id) {
+            fail('old identity changed') unless same($old_id,$j->{old_id});
+            no_mounts($old);
+            require_no_unknown_writers({},$old);
+            unless (($j->{cleanup_status}//'') eq 'IN_PROGRESS') {
+                fail('old manifest changed after commit') unless manifest($old,'.') eq $j->{old_sha};
+                $j->{cleanup_status} = 'IN_PROGRESS';
+                checkpoint('COMMITTED');
+            }
+            owner_file_call(sub {
+                fail('old identity changed before cleanup') unless same(ident($old),$j->{old_id});
+                no_mounts($old);
+                fail('cleanup parent identity changed') unless same(ident($tw),$parent_id);
+                my $removed = eval { remove_candidate_part($old, 1); 1 };
+                my $remove_error = $@;
+                fail('cleanup parent identity changed after removal') unless same(ident($tw),$parent_id);
+                if (!$removed) {
+                    # A removal helper can report an error even when the target
+                    # is gone. Only this bounded removal call may be reconciled;
+                    # identity, mount and other safety failures remain fatal.
+                    die $remove_error if defined ident($old);
+                    print STDERR "CLEANUP removal diagnostic (tree absent): $remove_error";
+                }
+                fail('old tree remains after cleanup') if defined ident($old);
+                sync_dir($tw);
+                return 1;
+            });
+        } else {
+            fail('old tree missing before recorded cleanup') unless ($j->{cleanup_status}//'') eq 'IN_PROGRESS';
+        }
+        # Verify independently in the supervisor. An inaccessible path is not
+        # a missing tree, and a replaced parent must never certify completion.
+        fail('cleanup parent identity changed') unless same(ident($tw),$parent_id);
+        fail('old tree remains after cleanup') if defined ident($old);
+        fail('active identity changed during cleanup') unless same(ident($root),$j->{new_id});
+        sync_dir($tw);
+        $j->{cleanup_status} = 'DONE';
+        unless (eval { checkpoint('COMMITTED'); 1 }) {
+            my $e = $@;
+            $j->{cleanup_status} = 'IN_PROGRESS';
+            die $e;
+        }
+        1;
+    };
+    if (!$ok) {
+        my $e = $@;
+        print STDERR "WARNING: committed cleanup pending: $e";
+        ui_event('[WARNING] Committed; previous-tree cleanup pending (see technical log)');
+        return 0;
+    }
+    ui_event('[ OK ] Temporary previous installation removed');
+    return 1;
+}
+
+sub discard_interrupted_zip_part {
+    return unless ($j->{backup_format}//'') eq 'zip-pax-v1';
+    my $p=$j->{backup_path}//'';
+    return unless length($p);
+    my $ok=eval {
+        my $base=sysop_backup_base();
+        fail('invalid interrupted ZIP destination') unless dirname($p) eq $base && manager_zip_name(basename($p));
+        owner_file_call(sub {
+            my $part="$p.partial";
+            my @st=lstat($part);
+            if(!@st) {fail("partial ZIP lstat: $!") unless $! == ENOENT; return 1;}
+            fail('unsafe interrupted ZIP file') unless S_ISREG($st[2]) && $st[3]==1 && $st[4]==$owner
+                && $st[5]==$group && ($st[2]&0777)==0600 && (realpath($part)//'') eq $part;
+            fail('both published and partial ZIP exist; review manually') if exists_path($p);
+            unlink($part) or fail("remove interrupted ZIP: $!");sync_dir($base);
+            print "Unpublished partial ZIP removed: $part\n";return 1;
+        },1);1;
+    };
+    print STDERR "WARNING: interrupted ZIP cleanup not completed: $@" unless $ok;
+}
 sub recover_tx {
     fail('production recovery disabled') unless $fixture || LIVE_ENABLED;
     my $state = $j->{state};
     my $tw = tree_work();
     if ($state eq 'COMMITTED') {
         fail('committed tree identity changed') unless same(ident($root), $j->{new_id});
+        cleanup_committed_old();
         print "COMMITTED; no rollback\n";
         return
     }
@@ -3771,10 +4994,12 @@ sub recover_tx {
         fail('restored manifest mismatch') unless manifest($root, '.') eq $j->{old_sha};
     }
     fail('restored identity mismatch') unless same(ident($root), $j->{old_id});
+    discard_interrupted_zip_part();
+    dxvars_recover_tree($tw);
     restore_policy('initial');
     checkpoint('ROLLED_BACK');
-    print "ROLLED_BACK; candidate/failed data retained; no automatic merge\n";
-    print "RECONCILIATION REVIEW_REQUIRED: failed tree contains persistence changes\n" if $j->{reconciliation} && $j->{reconciliation}{status} eq 'REVIEW_REQUIRED';
+    print (($j->{operation}//'') eq 'backup' ? "ROLLED_BACK; original service state restored; any published ZIP retained\n" : "ROLLED_BACK; candidate/failed data retained; no automatic merge\n");
+    print "RECONCILIATION REVIEW_REQUIRED: failed tree contains persistence changes\n" if ($j->{reconciliation}{status}//'') eq 'REVIEW_REQUIRED';
 }
 
 # ==========================================================================
@@ -3926,7 +5151,7 @@ sub manual_selftest {
                 $check->(-d "$w/old", 'manual original retained');
             }
             if ($name eq 'manual-verify-fail') {
-                $check->($j->{reconciliation} && $j->{reconciliation}{status} eq 'REVIEW_REQUIRED',
+                $check->($j->{reconciliation} && ($j->{reconciliation}{status}//'' ) eq 'REVIEW_REQUIRED',
                     'post-start persistence drift explicitly marked for review');
             }
             1;
@@ -4118,7 +5343,7 @@ sub archive_tx {
     load_journal();
     my $state = $j->{state};
     fail('production reconciliation review required before another transaction') if !$fixture
-        && $j->{reconciliation} && $j->{reconciliation}{status} eq 'REVIEW_REQUIRED';
+        && ($j->{reconciliation}{status}//'') eq 'REVIEW_REQUIRED';
     if (($j->{reconciliation}{status}//'') eq 'REVIEW_ACKNOWLEDGED') {
         fail('acknowledged failed tree changed') unless same(reconciliation_digest(),
             $j->{reconciliation}{reviewed_sha});
@@ -4127,6 +5352,7 @@ sub archive_tx {
         unless $state =~  /\A(?:PLANNED|STAGED|COMMITTED|ROLLED_BACK)\z/;
     my $expected = $state eq 'COMMITTED'?$j->{new_id}:$j->{old_id};
     fail('active tree identity changed') unless same(ident($root), $expected);
+    fail('committed cleanup pending; original retained') if $state eq 'COMMITTED' && !cleanup_committed_old();
     my $dest = "$work-archive-".time.'-'.substr(random_token(), 0, 12);
     move_tree($work, $dest);
     print "ARCHIVED $state $dest; no data deleted\n";
@@ -4143,6 +5369,7 @@ sub rollover_workspace {
 }
 
 sub execute_transaction {
+    $transaction_error = '';
     load_journal();
     my $ok = eval {
         local $SIG{INT} = sub {
@@ -4156,6 +5383,7 @@ sub execute_transaction {
     };
     if (!$ok) {
         my $e = $@;
+        $transaction_error = $e;
         print STDERR $e;
         if ($j->{state} !~ /\A(?:PLANNED|STAGED|COMMITTED)\z/) {
             my $r = eval {
@@ -4333,7 +5561,8 @@ sub selftest {
             local $base = $b;
             my $cfg = $json->decode(read_file("$b/services.json"));
             for my $r (@stop) {
-                my $expected = $cfg->{$r} && !($r eq 'spider' && $name eq 'inactive-spider');
+                my $expected = $cfg->{$r} && !($r eq 'spider' && $name eq 'inactive-spider')
+                    && !($r eq 'web' && $name eq 'inactive-web');
                 $check->((fixture_pids($r)?1:0) == ($expected?1:0), "$name service policy $r")
             };
             1
@@ -4406,11 +5635,13 @@ sub selftest {
         write_file("$b/repo/another-revision", "new remote revision\n");
         run('git', '-C', "$b/repo", 'add', '.');
         run('git', '-C', "$b/repo", 'commit', '-qm', 'advanced remote');
-        $check->($cmd->($b, 'fixture-update') != 0, 'remote moved after staging; blocked');
+        my $staged = $json->decode(read_file("$b/.dxs-updater-live/journal.json"))->{head};
+        $check->($cmd->($b, 'fixture-update') == 0, 'remote moved after staging; approved commit activated');
+        $check->(git_value("$b/live", 'rev-parse', 'HEAD') eq $staged, 'approved immutable commit retained');
         local $base = $b;
         $check->(fixture_pids('spider') && fixture_pids('web') && fixture_pids('admin'),
-            'stale stage did not stop writers');
-        $check->($cmd->($b, 'fixture-archive') == 0, 'stale stage archived without deletion');
+            'services restored after approved commit');
+        $check->($cmd->($b, 'fixture-archive') == 0, 'completed transaction archived without deletion');
         $check->($cmd->($b, 'fixture-prepare') == 0, 'new transaction after archive');
         $check->($cmd->($b, 'fixture-update') == 0, 'new HEAD activated after reprepare');
         1;
@@ -4634,7 +5865,7 @@ sub systemd_selftest {
                 "$case persistent and upstream data");
             for my $r (@stop) {
                 my $u = unit_info($r);
-                my $want = $new?($exists{$r} && ($r ne 'spider' || $initial{$r})):$initial{$r};
+                my $want = $initial{$r};
                 if (!$exists{$r}) {
                     $check->(($u->{LoadState}//'') eq 'not-found', "$case $r remains absent");
                     next
@@ -4694,6 +5925,7 @@ sub git_prepare_check {
 # Operator interface. The existing engine remains the only mutation path.
 # Preview never mutates the active installation; live operations require consent.
 my ($ui_log, $ui_console, $ui_logpath);
+my $ui_outcome = 'cancelled';
 my %ui_label = (spider => 'DXSpider', web => 'DXWeb', admin => 'DXWeb Admin');
 
 # ==========================================================================
@@ -4726,7 +5958,7 @@ sub ui_section {
     print {$ui_log} "\n=== SCREEN: $label ===\n" if $ui_log;
     if ($clear && ui_screen_enabled()) {
         print "\e[2J\e[H", ("=" x 62), "\n DXSpider Manager ", VERSION, "\n", ("=" x 62), "\n";
-        print LIVE_ENABLED ? " LIVE - explicit confirmation required\n" : " PREVIEW - production actions disabled\n";
+        print LIVE_ENABLED ? " LIVE\n" : " PREVIEW - production actions disabled\n";
         my ($os) = optional_read('/etc/os-release') =~ /^PRETTY_NAME="?([^"\n]+)"?$/m;
         print " OS: ", ui_safe($os//'unknown'), " | Perl: $^V\n";
     }
@@ -4760,7 +5992,7 @@ sub ui_result {
 
 sub ui_ask {
     my ($prompt, $default) = @_;
-    print $prompt, defined($default)?" [$default]":'', ': ';
+    print "\n", $prompt, defined($default)?" [$default]":'', ': ';
     my $s = <STDIN>;
     return undef unless defined $s;
     chomp $s;
@@ -4862,6 +6094,7 @@ sub ui_discover {
     for my $pid(all_pids()) {
         my $p = proc_info($pid) or next;
         next unless manual_candidate($p);
+        next if isolated_foreign_process($p);
         my $a = $p->{argv}[-1];
         if($a=~m{^/.*?/perl/cluster\.pl$}) {
             $add->(dirname(dirname($a)), 'running DXSpider')
@@ -4906,7 +6139,7 @@ sub ui_recovery_path {
 
 sub ui_choose_for {
     my ($action, @r) = @_;
-    my $prompt = $action eq 'update'?'Select DXSpider installation to update':$action eq 'recovery'?'Select DXSpider installation for recovery':'Select DXSpider installation to inspect';
+    my $prompt = $action eq 'update'?'Select DXSpider installation to update':$action eq 'recovery'?'Select DXSpider installation for recovery':$action eq 'backup'?'Select DXSpider installation to back up':'Select DXSpider installation to inspect';
     while (1) {
         print "\nDXSpider installation candidates found: ", scalar(@r), "\n";
         for my $i(0..$#r) {
@@ -4960,7 +6193,11 @@ sub manager_state_path {
         if @present > 1;
 
     my $p = @present ? $present[0] : $current;
-    my $trusted = eval { protected_ancestors(dirname($p)); 1 };
+    my $trusted = eval {
+        if (@present) { protected_ancestors(dirname($p)); }
+        else { ensure_protected_parents(dirname($p), $create); }
+        1;
+    };
     if (!$trusted) {
         my $error = $@;
         chomp $error;
@@ -4978,6 +6215,35 @@ sub manager_state_path {
     fail("unsafe manager state directory $p") unless @s && S_ISDIR($s[2])
         && $s[4] == 0 && !($s[2]&0077);
     return $p;
+}
+
+# Missing system parents are not a security problem. Existing unsafe parents
+# are. Create only missing directories under an already protected ancestor;
+# never chmod/chown an existing system directory or follow a symbolic link.
+# In read-only mode validate the nearest existing ancestor without writing.
+sub ensure_protected_parents {
+    my ($p, $create) = @_;
+    path_check($p) unless $p eq '/';
+    my @missing;
+    my $q = $p;
+    while (1) {
+        my @st = lstat($q);
+        last if @st;
+        fail("cannot inspect protected directory $q: $!") unless $! == ENOENT;
+        fail('root directory missing') if $q eq '/';
+        unshift @missing, $q;
+        $q = dirname($q);
+    }
+    protected_ancestors($q);
+    return 1 unless $create;
+    for my $d (@missing) {
+        protected_ancestors(dirname($d));
+        { local $!; my $old = umask(0022); my $ok = mkdir($d, 0755); my $err = "$!"; umask($old);
+          fail("cannot create protected parent $d: $err") unless $ok || -d $d; }
+        protected_ancestors($d);
+        sync_dir(dirname($d));
+    }
+    return 1;
 }
 
 sub protected_ancestors {
@@ -5167,7 +6433,7 @@ sub install_recover_registered {
 sub ui_open_log {
     return if $ui_log;
     my ($action) = @_;
-    $action = 'update' unless defined($action) && $action =~  /\A(?:install|update|restore)\z/;
+    $action = 'update' unless defined($action) && $action =~  /\A(?:install|update|restore|backup)\z/;
     my $p = manager_state_directory(1);
     $ui_logpath = "$p/$action-".POSIX::strftime('%Y%m%d-%H%M%S',
         localtime).'-'.substr(random_token(),
@@ -5212,7 +6478,7 @@ sub ui_step {
     STDERR->autoflush(1);
     undef $ui_console;
     ui_result($ok ? "[ OK ] $label" : "[FAIL] $label (see technical log)");
-    return($ok, $result);
+    return($ok, $result, $e);
 }
 
 sub ui_revision {
@@ -5251,9 +6517,11 @@ sub ui_ports {
 # ==========================================================================
 
 sub ui_services {
-    my ($u, $inventory_blocks) = service_inventory();
+    my ($u, $inventory_blocks) = @_;
+    ($u, $inventory_blocks) = service_inventory() unless $u;
     my $known = known_unit_processes($u);
     my @manual;
+    my %unmanaged_web;
     my @other;
     my @custom;
     # Never infer a restart contract from cwd alone. Match candidate for display;
@@ -5262,8 +6530,12 @@ sub ui_services {
         my $p = proc_info($q->[0]) or next;
         if (manual_tree_candidate($p, $root)) {
             push @manual, $p
+        } elsif (my $role = unmanaged_web_role($p, $root)) {
+            push @{$unmanaged_web{$role}}, $p;
         } else {
-            push @other, "PID $q->[0] ($q->[1])"
+            my $name = optional_read("/proc/$q->[0]/comm");
+            chomp $name;
+            push @other, "PID $q->[0] ".ui_safe($name)." ($q->[1])"
         }
     }
     my %s;
@@ -5274,9 +6546,28 @@ sub ui_services {
         my $active = $v->{ActiveState}//'unknown';
         my $label = $ui_label{$r};
         my $o = {state => 'Unknown', after => 'BLOCKED', unit => $v->{name}, ports => []};
-        if ($load eq 'loaded' && !$v->{associated}) {
-            $o->{state} = 'Unit belongs to another or unknown installation';
-            push @block, "$label unit is not associated with selected tree"
+        if ($unmanaged_web{$r}) {
+            my @p = @{$unmanaged_web{$r}};
+            if (@p == 1 && manual_companion_safe($v) && manual_web_launch_match($p[0],$r)) {
+                $o->{state} = "Running manually (PID $p[0]{pid})";
+                $o->{after} = 'Restart manually (requires confirmed launch contract)';
+                $o->{manual} = 1;
+                $o->{companion_state} = $active;
+                $o->{manual_unit_guard} = {load => $load, sha => $v->{unit_sha}, identity => unit_identity($v)};
+                $o->{process} = $p[0];
+                $o->{ports} = [ui_ports({$p[0]{pid} => $p[0]{start}})];
+            } else {
+                my $pids = join(', ', map {$_->{pid}} @p);
+                $o->{state} = "Unmanaged web process (PID $pids); systemd $active";
+                push @block, "$label: unmanaged web process PID $pids; launch/stop contract not verified";
+            }
+        }
+        elsif ($r eq 'spider' && @manual && $load eq 'loaded' && !$v->{associated}) {
+            push @block, 'DXSpider manual process and unrelated companion unit; review before update';
+        }
+        elsif ($load eq 'loaded' && !$v->{associated}) {
+            $o->{state} = 'Unit not associated with this installation';
+            $o->{after} = 'SKIPPED (unrelated unit)';
         }
         elsif (!$v->{ok}) {
             $o->{state} = 'systemd status unavailable';
@@ -5301,9 +6592,14 @@ sub ui_services {
             $o->{state} = $r eq 'spider'?'Stopped / manual start pending':'Service not installed';
             $o->{after} = $r eq 'spider'?'Remain stopped; operator starts manually':'SKIPPED (no unit)'
         }
-        elsif ($load eq 'loaded' && unit_definition_ok($v, $r) && (($active eq 'active'
-            && $v->{confirmed})
-            || ($active eq 'inactive' && unit_stopped($v)))) {
+        elsif ($load eq 'loaded' && $active =~ /\A(?:inactive|failed)\z/ && unit_stopped($v)) {
+            $o->{state} = 'Stopped (systemd)';
+            $o->{after} = 'Remain stopped';
+            $o->{inactive} = 1;
+            $o->{unit_info} = $v;
+        }
+        elsif ($load eq 'loaded' && unit_definition_ok($v, $r) && $active eq 'active'
+            && $v->{confirmed}) {
             my $problem = unit_stop_error($v, $r);
             if (length $problem) {
                 $o->{state} = 'Unsafe service stop';
@@ -5312,8 +6608,8 @@ sub ui_services {
                 next;
             }
             $o->{state} = $active eq 'active'?"Running (systemd, PID $v->{MainPID})":'Stopped (systemd)';
-            $o->{after} = $r eq 'spider'
-                && $active ne 'active'?'Remain stopped':$active eq 'active'?'Restart existing service':'Start existing service';
+            $o->{after} = service_desired(1, $active eq 'active')
+                ? 'Restart existing service' : 'Remain stopped';
             $o->{unit_info} = $v;
             $o->{inactive} = 1 if $active eq 'inactive';
             if ($v->{confirmed}) {
@@ -5328,13 +6624,14 @@ sub ui_services {
         $s{$r} = $o;
     }
     push @block, 'Other process references: '.join(', ',
-        @other).' (leave installation directories before updating)' if @other;
+        @other) if @other;
     return {roles => \%s, block => \@block, custom => \@custom};
 }
 
 sub ui_service_table {
     my ($s) = @_;
     for my $r(@start) {
+        print "\n" if $r ne $start[0];
         my $x = $s->{roles}{$r};
         my $state = $x->{state};
         $state =~ s/ \(PID \d+\)//;
@@ -5346,10 +6643,11 @@ sub ui_service_table {
         }
         print "                 After update: $x->{after}\n"
     }
+    print "\n";
     for my $b(@{$s->{block}}) {
         print {$ui_log} "SERVICE BLOCK: $b\n" if $ui_log;
         if ($b =~ /^Other process references:/) {
-            print "\n  BLOCK: Other processes are using the installation.\n  Leave its directories in other terminals before updating.\n  Process details are in the technical log.\n"
+            print "\n  BLOCK: $b\n  Stop the indicated process or close its writable files before retrying.\n"
         } else {
             print "  BLOCK: $b\n"
         }
@@ -5357,92 +6655,49 @@ sub ui_service_table {
     print {$ui_log} $json->encode($s), "\n" if $ui_log;
 }
 
+sub default_service_probe {
+    my ($r, $port) = @_;
+    return $r eq 'spider'
+        ? {type => 'prompt', port => $port, expect => 'login: '}
+        : {type => 'title', port => $port, path => '/', status => 200,
+            expect => $r eq 'web'?'DXSpider Web':'DXSpider Web Supervision'};
+}
+
+sub select_service_probe {
+    my ($r, $o) = @_;
+    my %default = (spider => 7300, web => 7380, admin => 7381);
+    my @ports = sort { ($b == $default{$r}) <=> ($a == $default{$r}) || $a <=> $b }
+        grep { $r ne 'spider' || $_ != 27754 } @{$o->{ports}};
+    for my $port (@ports) {
+        my $p = default_service_probe($r, $port);
+        local $manual_launch_dir = "$root/perl";
+        my $ok = eval {
+            $o->{manual} ? manual_contract($o->{process}, $p, $r) : probe_unit($r, $p, $o->{unit_info});
+            1;
+        };
+        if ($ok) {
+            print "  $ui_label{$r} port $port: verified\n";
+            return $p;
+        }
+        my $err = $@;
+        print "  $ui_label{$r} port $port: ", ui_safe($err), "\n";
+        die $err unless readiness_retryable($err);
+    }
+    return undef;
+}
+
 sub ui_probe_preview {
     my ($s) = @_;
-    my %defaults = (spider => 7300, web => 7380, admin => 7381);
     my %probes;
-    for my $r(@start) {
+    for my $r (@start) {
         my $o = $s->{roles}{$r};
-        next unless $o->{manual} || $o->{unit_info};
-        if ($o->{inactive}) {
-            next if $r eq 'spider';
-            # No live socket exists: obtain an explicit endpoint for post-start
-            # verification rather than claim that a stopped service was probed.
-            my $port = ui_ask("$ui_label{$r} port for verification after startup (0 to skip)",
-                $defaults{$r});
-            if (defined($port) && $port =~ /\A[1-9]\d{0,4}\z/ && $port <= 65535) {
-                $probes{$r} = {type => 'title', port => 0+$port, path => '/', status => 200,
-                    expect => $r eq 'web'?'DXSpider Web':'DXSpider Web Supervision'};
-                print "  $ui_label{$r}: functional verification deferred until startup.\n";
-            } else { print "  $ui_label{$r}: no verification port; activation would be blocked.\n";
-            }
-            next;
-        }
+        next if $o->{after} =~ /\A(?:Remain stopped|SKIPPED|BLOCKED)/;
         if ($o->{manual}) {
-            unless (ui_yes("Confirm manual launch from $root/perl using ./cluster.pl for the plan?",
-                0)) {
-                print "  Manual restart not approved; activation would be blocked.\n";
-                next
-            }
+            return undef unless ui_yes("Restart the observed manual $ui_label{$r} with its verified account?", 1);
         }
-        my @ports = @{$o->{ports}};
-        unless (@ports) {
-            print "  $ui_label{$r}: no observed local listener; activation would be blocked.\n";
-            next
-        }
-        my %valid;
-        for my $port (@ports) {
-            my $p = $r eq 'spider'
-                ? {type => 'prompt', port => $port, expect => 'login: '}
-                : {type => 'title', port => $port, path => '/', status => 200,
-                    expect => $r eq 'web'?'DXSpider Web':'DXSpider Web Supervision'};
-            my $saved = $manual_launch_dir;
-            my ($ok, $result) = ui_step("Testing $ui_label{$r} endpoint $port", sub {
-                my $verified = eval {
-                    if ($o->{manual}) {
-                        $manual_launch_dir = "$root/perl";
-                        manual_contract($o->{process}, $p);
-                    } else {
-                        probe_unit($r, $p, $o->{unit_info});
-                    }
-                    1;
-                };
-                my $err = $@;
-                if (!$verified) {
-                    die $err unless readiness_retryable($err);
-                    print "Endpoint $port not ready or not a matching service: $err";
-                }
-                return $verified ? 1 : 0;
-            });
-            $manual_launch_dir = $saved;
-            # An identity or ownership error is not an ordinary invalid port.
-            return undef unless $ok;
-            if ($result) {
-                $valid{$port} = $p;
-                print "  $ui_label{$r} port $port: verified\n";
-            } else {
-                print "  $ui_label{$r} port $port: no matching response\n";
-            }
-        }
-        my @valid = sort {$a <=> $b} keys %valid;
-        unless (@valid) {
-            print "  $ui_label{$r}: no verified functional endpoint.\n";
-            next;
-        }
-        my $port = @valid == 1 ? $valid[0] : undef;
-        my $def = exists($valid{$defaults{$r}}) ? $defaults{$r} : $valid[0];
-        while (!defined $port) {
-            my $a = ui_ask("$ui_label{$r} verified functional probe port (Q to cancel)", $def);
-            return undef unless defined($a) && $a !~ /\Aq\z/i;
-            if ($a =~ /\A[1-9]\d{0,4}\z/ && exists $valid{$a}) {
-                $port = 0+$a;
-            } else {
-                print 'Choose a verified port: ', join(', ', @valid), ".\n";
-            }
-        }
-        $probes{$r} = $valid{$port};
+        my $p = select_service_probe($r, $o);
+        $probes{$r} = $p if $p;
     }
-    print {$ui_log} "Functional observations: ", $json->encode(\%probes), "\n" if $ui_log;
     return \%probes;
 }
 
@@ -5480,12 +6735,16 @@ sub ui_capacity_table {
         $c->{free}-$c->{need}]) {
         printf "  %-30s %s\n", $pair->[0].':', ui_gib($pair->[1])
     }
-    print $c->{fits}?"  Capacity: OK (space and inodes)\n":"  Capacity: BLOCK - insufficient space or inodes.\n";
+    if($c->{backup_deferred}) {
+        print '  Uncompressed backup estimate: ',ui_gib($c->{backup_upper}),"\n";
+        print "  Compressed size is not known yet. The preparation estimate uses a minimum ZIP allowance.\n  Exact capacity is checked after services stop; if insufficient, the original is restarted.\n";
+    }
+    print $c->{fits}?($c->{backup_deferred}?"  Capacity: OK for preparation (backup size pending)\n":"  Capacity: OK (space and inodes)\n"):"  Capacity: BLOCK - insufficient space or inodes.\n";
 }
 
 sub ui_tracked_changes {
     my ($dirty) = @_;
-    return ('NO_GIT') if $dirty eq 'NO_GIT';
+    return ($dirty) if $dirty =~ /\A(?:NO_GIT|UNREADABLE_GIT)\z/;
     return grep {$_ !~ /\A(?:\?\?|!!) /} split /\0/, $dirty;
 }
 
@@ -5611,26 +6870,40 @@ sub retained_points {
             && ($v->{fixture}//-1) == ($fixture?1:0);
         next unless ($v->{state}//'') =~  /\A(?:COMMITTED|ROLLED_BACK)\z/;
         for my $kind (qw(old backup)) {
-            next if $kind eq 'old' && $v->{state} ne 'COMMITTED';
+            next if $kind eq 'old' && ($v->{state} ne 'COMMITTED' || $v->{cleanup_policy});
             next unless ($v->{home_layout}//0) == ($layout->{home}?1:0);
             my $tw = $layout->{home}?"$dir/trees":$dir;
-            my $path = $kind eq 'old'?"$tw/old":"$tw/backup/spider";
+            my $path = $kind eq 'old'?"$tw/old":($v->{backup_path}//"$tw/backup/spider");
+            if ($kind eq 'backup' && defined($v->{backup_path})) {
+                my $base = eval { sysop_backup_base() };
+                next unless defined($base) && $path =~ m{^\Q$base\E/spider-\d{8}-\d{6}-[0-9a-f]{12}/spider$};
+            }
             my $sha = $kind eq 'old'?$v->{old_sha}:$v->{backup_sha};
             next unless defined($sha) && $sha =~  /\A[0-9a-f]{64}\z/ && -d $path && !-l $path
                 && (realpath($path)//'') eq $path;
             next if $kind eq 'old' && !same(ident($path), $v->{old_id});
             push @points, {workspace => $dir, path => $path, kind => $kind, sha => $sha,
-                updated => $v->{updated}//0};
+                external => ($kind eq 'backup' && defined($v->{backup_path}))?1:0,
+                updated => ($kind eq 'backup' ? ($v->{backup_created}//$v->{updated}//0) : ($v->{updated}//0))};
         }
+    }
+    unless ($fixture) {
+        my %known = map {$_->{path}=>1} @points;
+        my @external = eval {autonomous_backup_points()};
+        print STDERR "Autonomous backup discovery: $@" if $@;
+        push @points, grep {!$known{$_->{path}}++} @external;
     }
     return sort { $b->{updated}<=>$a->{updated} || $a->{path} cmp $b->{path} } @points;
 }
 
 sub verify_restore_point {
     my ($point) = @_;
-    if ($home_fs && !$fs_child) {
-        require_no_unknown_writers({}, $point->{path}) if $point->{kind} eq 'legacy';
-        return owner_file_call(sub {verify_restore_point($point)});
+    if ($point->{kind} eq 'zip') {
+        zip_verify_point($point,undef,1); return $point->{sha};
+    }
+    if (!$fs_child && ($home_fs || ($owner && $point->{external}))) {
+        require_no_unknown_writers({}, $point->{path}) if $point->{kind} eq 'legacy' || $point->{kind} eq 'orphan';
+        return owner_file_call(sub {verify_restore_point($point)},1);
     }
     my $path = $point->{path};
     no_mounts($path);
@@ -5647,7 +6920,7 @@ sub verify_restore_point {
     my @s = stat("$path/perl/cluster.pl");
     fail('restore point belongs to a different account') unless ($s[4] == $owner && $s[5] == $group)
         || ($point->{kind} eq 'old' && ($s[4] == $owner || $s[4] == 0));
-    if ($point->{kind} eq 'backup') {
+    if ($point->{kind} eq 'backup' || $point->{kind} eq 'orphan') {
         for my $d (@backup_empty) {
             next unless exists_path("$path/$d");
             fail('unsafe excluded backup directory') unless -d "$path/$d" && !-l "$path/$d";
@@ -5656,7 +6929,7 @@ sub verify_restore_point {
             closedir $dh;
             fail('unexpected contents in excluded backup directory') if @n;
         }
-        fail('backup manifest mismatch') unless manifest($path, ':backup', '.') eq $point->{sha};
+        fail('backup manifest mismatch') unless defined($point->{sha}) && manifest($path, ':backup', '.') eq $point->{sha};
     } elsif ($point->{kind} eq 'legacy') {
         require_no_unknown_writers({}, $path) unless $fs_child;
         fail('legacy backup changed since import verification') if defined($point->{sha})
@@ -5684,9 +6957,14 @@ sub restore_candidate_check {
 
 sub restore_prepare {
     my ($point, $normalize_restore) = @_;
+    return restore_prepare_zip($point,$normalize_restore) if $point->{kind} eq 'zip';
     # Caller holds the stable installation lock. Re-discover and revalidate;
     # do not trust a path from an interactive selection or CLI argument alone.
-    if ($point->{kind} eq 'legacy') {
+    if ($point->{kind} eq 'orphan') {
+        my $checked=orphan_backup_point($point->{path},1);
+        fail('imported backup changed since verification') unless $checked->{sha} eq $point->{sha};
+        $point=$checked;
+    } elsif ($point->{kind} eq 'legacy') {
         my $checked = legacy_backup_point($point->{workspace});
         fail('legacy backup changed since selection') unless $checked->{sha} eq $point->{sha}
             && $checked->{legacy_meta_sha} eq $point->{legacy_meta_sha};
@@ -5715,7 +6993,7 @@ sub restore_prepare {
         1);
     my $archived = rollover_workspace();
     if (defined($archived) && $point->{workspace} eq $work) {
-        $point->{path} = $archived.substr($point->{path}, length($work));
+        $point->{path} = $archived.substr($point->{path}, length($work)) if under($point->{path},$work);
         $point->{workspace} = $archived;
     }
     fail('restore source changed during archival') unless verify_restore_point($point) eq $sha;
@@ -5724,14 +7002,15 @@ sub restore_prepare {
     fail('restore branch not supported') unless $target->{branch} =~ /\A(?:mojo|test)\z/;
     fail('restore HEAD unavailable') unless $target->{head} =~ /\A[0-9a-f]{40,64}\z/;
     $branch = $target->{branch};
-    $backup = 0; # the complete current tree is retained by rename
+    $backup = 0; # current tree is temporary rollback protection
     $j = {version => 1, operation => 'restore', root => $root, fixture => $fixture?1:0,
         systemd_fixture => $systemd_fixture?1:0, branch => $branch,
         head => $target->{head}, old_id => ident($root), backup => 0, reserve => $reserve,
-            dirty_sha => local_fingerprint($root, local_changes($root)),
+        source_policy => 'retain-original',
         owner => $owner, group => $group, restore_source => $point->{path}, restore_sha => $sha,
             git_version_metadata => version_identity($point->{path})};
     $j->{home_layout} = 1 if $home_fs;
+    $j->{cleanup_policy} = 1 unless $fixture;
     checkpoint('PLANNED');
     my $tw = tree_work();
     if ($normalize_restore) {
@@ -5744,11 +7023,108 @@ sub restore_prepare {
     $j->{new_id} = ident("$tw/candidate");
     restore_candidate_check();
     fail('restore source changed during copy') unless verify_restore_point($point) eq $sha;
+    dxvars_restore_candidate("$tw/candidate");
     sqlite_check("$tw/candidate");
     restore_candidate_check();
     sync_tree("$tw/candidate");
     checkpoint('STAGED');
     print "RESTORE STAGED $j->{head}; original restore point retained\n";
+}
+
+sub restore_prepare_zip {
+    my ($point,$normalize_restore)=@_;
+    tools_check(); zip_require(); no_mounts($root); normalization_preflight($root,0);
+    my $checked=zip_verify_point($point,zip_capacity_limits(),1);
+    my $size=$checked->{size}; my ($mb,$mn)=capacity_margin($size->{bytes},$size->{inodes});
+    capacity_check($size->{bytes}+$mb,$size->{inodes}+$mn,1);
+    my $v=$checked->{manifest}{revision};
+    fail('ZIP backup has no restorable Git revision') unless $v->{branch}=~/\A(?:mojo|test)\z/ && $v->{head}=~/\A[0-9a-f]{40,64}\z/;
+    rollover_workspace(); configure_tmp();
+    $branch=$v->{branch}; $backup=0;
+    $j={version=>1,operation=>'restore',root=>$root,fixture=>$fixture?1:0,systemd_fixture=>$systemd_fixture?1:0,
+        branch=>$branch,head=>$v->{head},old_id=>ident($root),backup=>0,reserve=>$reserve,source_policy=>'retain-original',
+        owner=>$owner,group=>$group,restore_source=>$point->{path},restore_zip_sha=>$point->{sha},normalize_restore=>1};
+    $j->{home_layout}=1 if $home_fs; $j->{cleanup_policy}=1 unless $fixture;
+    checkpoint('PLANNED');
+    my $candidate=tree_work().'/candidate';
+    $j->{restore_candidate_sha}=zip_extract_point($point,$candidate,$checked);
+    $j->{restore_sha}=$j->{restore_candidate_sha};
+    $j->{new_id}=ident($candidate); $j->{git_version_metadata}=version_identity($candidate);
+    restore_candidate_check(); dxvars_restore_candidate($candidate); sqlite_check($candidate); restore_candidate_check(); sync_tree($candidate);
+    checkpoint('STAGED'); print "RESTORE STAGED $j->{head}; ZIP retained\n";
+}
+
+sub backup_transaction {
+    my ($services,$probes)=@_;
+    fail('backup requires live confirmation') unless LIVE_ENABLED;
+    acquire(1); rollover_workspace(); configure_tmp();
+    tools_check();zip_require(); no_mounts($root); normalization_preflight($root,1);
+    my $v=zip_revision($root); $branch=$v->{branch}=~/\A(?:mojo|test)\z/?$v->{branch}:'mojo';
+    my $base=sysop_backup_base(); my $name=backup_zip_name($v);
+    $j={version=>1,operation=>'backup',root=>$root,fixture=>$fixture?1:0,systemd_fixture=>$systemd_fixture?1:0,
+        branch=>$branch,head=>$v->{head},old_id=>ident($root),new_id=>ident($root),backup=>0,reserve=>$reserve,
+        owner=>$owner,group=>$group,backup_path=>"$base/$name",backup_format=>'zip-pax-v1'};
+    $j->{home_layout}=1 if $home_fs; checkpoint('PLANNED');
+    my $ok=eval {
+        local $SIG{INT}=sub {fail('interrupted')};local $SIG{TERM}=sub {fail('terminated')};
+        local $approved_services=$services; local $approved_probes=$probes;
+        local $manual_launch_dir="$root/perl";
+        $j->{services}=service_plan();save_manual_environments();checkpoint('STOPPING');
+        for my $r (@stop) {
+            next unless $j->{services}{$r}{initial};
+            $j->{intent}="stop:$r";checkpoint('STOPPING');ui_event("Stopping $r");adapter_stop($r);
+            $j->{intent}="stopped:$r";checkpoint('STOPPING');ui_event("[ OK ] $r stopped");
+        }
+        quiescent();
+        fail('active installation changed before backup') unless same(ident($root),$j->{old_id});
+        normalization_preflight($root,1,1);checkpoint('QUIESCENT');
+        checkpoint('BACKING_UP');ui_event('Measuring, creating and verifying compressed backup');
+        my $z=external_backup_zip($base,$name);
+        @{$j}{qw(backup_sha backup_meta_sha backup_created backup_bytes)}=@{$z}{qw(sha meta_sha created bytes)};
+        checkpoint('BACKING_UP');quiescent();
+        fail('active installation changed during backup') unless same(ident($root),$j->{old_id});
+        checkpoint('STARTING');ui_event('Restoring original service state');restore_policy('initial');
+        checkpoint('VERIFIED');checkpoint('COMMITTED');1;
+    };
+    if(!$ok) {
+        my $e=$@;print STDERR $e;
+        if($j->{state}!~/\A(?:PLANNED|COMMITTED)\z/) {
+            my $r=eval {recover_tx();1};
+            if(!$r){print STDERR "RECOVERY REQUIRED: $@";eval{checkpoint('RECOVERY_REQUIRED')};}
+        }
+        die $e;
+    }
+    return $j->{backup_path};
+}
+sub ui_backup {
+    my (undef,$existing)=ui_journal();
+    fail('previous transaction requires recovery through Restore') if $existing
+        && (($existing->{state}//'') !~ /\A(?:PLANNED|STAGED|COMMITTED|ROLLED_BACK)\z/
+            || ($existing->{reconciliation}{status}//'') eq 'REVIEW_REQUIRED');
+    ui_section('BACKUP SETTINGS');
+    return 1 unless update_dependencies(1);
+    my ($ok,$details)=ui_step('Checking backup access and tools',sub {
+        tools_check();zip_require();normalization_preflight($root,1);no_mounts($root);
+        my $base=sysop_backup_base();my $b=backup_sizes($root,0);my ($free,$in)=available_capacity();
+        my ($mb,$mn)=capacity_margin(0,0);capacity_check($mb+1048576,$mn+2,0);
+        return {base=>$base,estimate=>$b->{bytes},free=>$free,version=>zip_revision($root)};
+    });return 1 unless $ok;
+    print '  Installation: ',ui_safe($root),"\n  Version/build: ",ui_safe($details->{version}{describe}),
+        "\n  Backup directory: ",ui_safe($details->{base}),"\n  Uncompressed estimate: ",ui_gib($details->{estimate}),
+        "\n  Available: ",ui_gib($details->{free}),"\n";
+    print "  ZIP is streamed directly; exact compressed capacity is checked after services stop.\n  Historical log contents are excluded; original installation is not replaced.\n";
+    my ($sok,$services)=ui_step('Detecting running services',sub {ui_services()});return 1 unless $sok;
+    ui_service_table($services);return 1 if @{$services->{block}};
+    if (!LIVE_ENABLED) { $ui_outcome='preview'; return 0; }
+    my $probes=ui_probe_preview($services);return 1 unless ui_probes_complete($services,$probes);
+    return 0 unless ui_yes('Create compressed backup now? Running services will be interrupted',0);
+    ui_section('CREATING BACKUP');
+    my ($done,$path,$error)=ui_step('Creating verified ZIP backup',sub {backup_transaction($services,$probes)});
+    close $lock if $lock;undef $lock;
+    ui_section('BACKUP RESULT',0);
+    if($done){$ui_outcome='success';ui_result('[ OK ] Backup created successfully.');print "  Backup: ",ui_safe($path),"\n  Size: ",ui_gib($j->{backup_bytes}),"\n  Original service state restored.\n";return 0;}
+    ui_result('[FAIL] Backup operation did not complete.');print '  Reason: ',ui_safe($error),"\n";
+    print '  Transaction state: ',ui_safe($j->{state}//'unknown'),"\n" if $j;return 1;
 }
 
 sub ui_reconciliation {
@@ -5799,25 +7175,43 @@ sub ui_restore {
         ($w, $previous) = ui_journal();
     }
     if ($previous && ($previous->{state}//'') !~ /\A(?:PLANNED|STAGED|COMMITTED|ROLLED_BACK)\z/) {
-        ui_section('INTERRUPTED UPDATE OR RESTORE');
+        ui_section(($previous->{operation}//'') eq 'backup'?'INTERRUPTED BACKUP':'INTERRUPTED UPDATE OR RESTORE');
         print '  Transaction: ', ui_safe($previous->{state}), "\n  Workspace: ", ui_safe($w), "\n";
         if (!LIVE_ENABLED) {
             print "  Production recovery is unavailable in preview mode. No changes made.\n";
             return 1;
         }
-        return 0 unless ui_yes('Recover the previous installation and service state?', 0);
+        return 0 unless ui_yes(($previous->{operation}//'') eq 'backup'?'Recover the original service state?':'Recover the previous installation and service state?', 0);
         my ($ok) = ui_step('Recovering interrupted transaction', sub {
             acquire(0);
             load_journal();
             fail('transaction changed since selection')
                 unless ($j->{sequence}//0) == ($previous->{sequence}//0) && same($j->{old_id},
                 $previous->{old_id}) && same($j->{new_id}, $previous->{new_id});
-            recover_tx();
+            my $recovered=eval {recover_tx();1};
+            unless ($recovered) {my $e=$@; checkpoint('RECOVERY_REQUIRED'); die $e;}
             fail('rollback not verified') unless $j->{state} eq 'ROLLED_BACK';
         });
         close $lock if $lock;
         undef $lock;
+        $ui_outcome='success' if $ok;
         return $ok?0:1;
+    }
+    if ($previous && $previous->{state} eq 'COMMITTED' && $previous->{cleanup_policy}
+        && ($previous->{cleanup_status}//'') ne 'DONE' && LIVE_ENABLED) {
+        ui_section('COMMITTED TRANSACTION - CLEANUP PENDING');
+        print "  The active installation was committed. Temporary previous-tree cleanup is pending.\n";
+        if (ui_yes('Retry previous-tree cleanup now?', 1)) {
+            my ($ok) = ui_step('Completing committed cleanup', sub {
+                acquire(0); load_journal();
+                fail('transaction changed since selection') unless $j->{state} eq 'COMMITTED'
+                    && ($j->{sequence}//0) == ($previous->{sequence}//0)
+                    && same($j->{new_id},$previous->{new_id});
+                fail('cleanup still pending') unless cleanup_committed_old();
+            });
+            close $lock if $lock; undef $lock;
+            return 1 unless $ok;
+        }
     }
     ui_section('AVAILABLE RESTORE POINTS');
     my @points = retained_points();
@@ -5827,22 +7221,30 @@ sub ui_restore {
         if ($p) { push @points, $p; }
         else { print {$ui_log} "Legacy backup not offered: $@" if $ui_log; }
     }
-    print "  No verified previous installation or backup found.\n" unless @points;
+    print "  No previous installation or backup found.\n" unless @points;
+    if (@points) {
+        printf "  %-4s  %-16s  %-21s  %-7s  %s\n", 'No.','Date / Time','Type','Branch','Version/build';
+        print "  ----  ----------------  ---------------------  -------  -------------------\n";
+    }
     for my $i (0..$#points) {
         my $p = $points[$i];
-        my ($ok, $v) = ui_step('Reading restore point version', sub { ui_revision($p->{path}) });
-        $v = {} unless $ok;
+        my $v = $p->{kind} eq 'zip' ? $p->{display} : eval { ui_revision($p->{path}) };
+        print {$ui_log} "Restore point version: $@\n" if $@ && $ui_log;
+        $v ||= {};
         $p->{display} = $v;
-        printf "  [%d] %s  %s  %s\n", $i+1, POSIX::strftime('%Y-%m-%d %H:%M',
-            localtime($p->{updated})),
-            $p->{kind} eq 'old'?'Previous installation':$p->{kind} eq 'legacy'?'Bash backup (import checked)':'Additional backup', ui_safe($v->{describe}//'unavailable');
-        print "      Branch: ", ui_safe($v->{branch}//'unknown'), "\n";
+        printf "  %-4s  %-16s  %-21s  %-7s  %s\n", '['.($i+1).']', POSIX::strftime('%Y-%m-%d %H:%M',localtime($p->{updated})),
+            $p->{kind} eq 'old'?'Previous installation':$p->{kind} eq 'legacy'?'Bash backup':$p->{kind} eq 'orphan'?'Unverified directory':$p->{kind} eq 'zip'?'ZIP backup':'Additional backup',
+            ui_safe($v->{branch}//'unknown'),ui_safe($v->{describe}//'unavailable');
     }
-    print "\n  [B] Select a Bash backup directory\n  [Q] Cancel\n\n";
+    print "\n  [Z] Select a Manager ZIP backup file\n  [B] Select a Bash backup directory\n  [Q] Cancel\n\n";
     my $choice = ui_ask('Select restore point (Q to cancel)', undef);
     return 0 if !defined($choice) || $choice =~ /\Aq\z/i;
     my $p;
-    if ($choice =~ /\Ab\z/i) {
+    if ($choice =~ /\Az\z/i) {
+        return 1 unless update_dependencies(1);
+        my $file=ui_ask('Absolute ZIP backup path',undef); return 0 unless defined $file;
+        my ($ok,$point)=ui_step('Reading ZIP manifest',sub {zip_read_point($file)}); return 1 unless $ok; $p=$point;
+    } elsif ($choice =~ /\Ab\z/i) {
         my $dir = ui_ask('Backup directory', '/home/spider.backup');
         return 0 unless defined $dir;
         my ($ok, $point) = ui_step('Checking Bash backup', sub {legacy_backup_point($dir)});
@@ -5853,10 +7255,22 @@ sub ui_restore {
         fail('invalid restore point') unless $choice =~ /\A[1-9][0-9]*\z/ && $choice <= @points;
         $p = $points[$choice-1];
     }
+    if ($p->{kind} eq 'orphan') {
+        print "  WARNING: no original journal; integrity baseline can only be established now.\n";
+        return 0 unless ui_yes('Import this trusted directory backup?',0);
+        my ($ok,$point)=ui_step('Checking imported directory backup',sub {orphan_backup_point($p->{path},1)}); return 1 unless $ok;
+        $p=$point; $p->{display}=ui_revision($p->{path});
+    }
+    if ($p->{kind} eq 'zip') {
+        return 1 unless update_dependencies(1);
+        print "  ZIP integrity is not a signature. Restore only backups you trust.\n";
+        return 0 unless ui_yes('Use this trusted ZIP backup?',0);
+    }
     ui_section('RESTORE PLAN');
     my ($ok, $size) = ui_step('Checking restore point and space', sub {
-        verify_restore_point($p);
-        my $s = inventory_sizes($p->{path}, 1, 1, '.');
+        my $s;
+        if ($p->{kind} eq 'zip') { $s=zip_verify_point($p,zip_capacity_limits(),1)->{size}; }
+        else { verify_restore_point($p); $s=inventory_sizes($p->{path},1,1,'.'); }
         my ($mb, $mn) = capacity_margin($s->{bytes}+$s->{sqlite_bytes},
             $s->{inodes}+$s->{sqlite_inodes});
         capacity_check($s->{bytes}+$s->{sqlite_bytes}+$mb, $s->{inodes}+$s->{sqlite_inodes}+$mn, 1);
@@ -5868,22 +7282,10 @@ sub ui_restore {
     print '  Restore: ', ui_safe($p->{display}{describe}//'unavailable'), "\n";
     print '  Restore data: ', ui_gib($size->{bytes}), "\n";
     print '  Restore source: ', ui_safe($p->{path}), "\n";
-    print "  Bash backup: integrity baseline established now, not at backup creation.\n  Historical service files will not be installed; current startup policy applies.\n" if $p->{kind} eq 'legacy';
-    print "\n  Historical configuration and user data will replace current data.\n  The current tree and selected restore point will be retained.\n";
-    my $normalize_restore = 0;
-    if ($home_fs) {
-        my ($aok, $audit) = ui_step('Checking historical ownership', sub {
-            my $current = normalization_preflight($root, 0);
-            my $historical = normalization_preflight($p->{path}, 0);
-            return {different => $current->{different} + $historical->{different}};
-        });
-        return 1 unless $aok;
-        if ($audit->{different}) {
-            print "  Current or historical tree has different owners/groups; both originals remain unchanged.\n";
-            return 0 unless ui_yes('Normalize ownership and safe permissions in the restore copy?', 0);
-            $normalize_restore = 1;
-        }
-    }
+    print "  Imported backup: integrity baseline established now, not at backup creation.\n  Historical service files will not be installed; current startup policy applies.\n" if $p->{kind} eq 'legacy' || $p->{kind} eq 'orphan';
+    print "\n  Historical configuration and user data will replace current data.\n  The current tree is temporary rollback protection and will be deleted after success.\n  The selected restore point will be retained.\n";
+    my $normalize_restore = 1;
+    print "  The restore copy will be normalized to the installation account.\n";
     if (!LIVE_ENABLED) {
         print "\n  Production restoration is not enabled. Only preparation is available.\n";
         return 0 unless ui_yes('Prepare and verify the restore candidate?', 0);
@@ -5910,6 +7312,7 @@ sub ui_restore {
     if (LIVE_ENABLED) {
         return ui_execute_staged($services, $probes, {%$j});
     }
+    $ui_outcome='preview';
     return 0;
 }
 
@@ -5917,7 +7320,7 @@ sub ui_restore {
 # the operator confirms the verified plan in a live interactive session.
 
 sub ui_execute_staged {
-    my ($services, $probes, $expected) = @_;
+    my ($services, $probes, $expected, $before) = @_;
     fail('production activation disabled') unless LIVE_ENABLED;
     fail('service preflight blocked') if @{$services->{block}};
     for my $r (@start) {
@@ -5925,254 +7328,277 @@ sub ui_execute_staged {
         next if $o->{after} =~ /\A(?:Remain stopped|SKIPPED)/;
         fail("functional probe required for $ui_label{$r}") unless $probes->{$r};
     }
-    print "\n  The manager will stop and restart the appropriate services.\n  The current installation will be retained.\n";
+    print "\n  The manager will stop and restart the appropriate services.\n  The current installation is retained until successful commit, then removed.\n";
+    print "  No additional backup: the current tree will not be a restore point after success.\n" unless $expected->{backup};
+    if (($expected->{operation}//'update') eq 'update') {
+        my ($ok, $d) = ui_step('Reviewing current local program changes', sub {installed_git_changes($root)});
+        if ($ok) {
+            my @changes = ui_tracked_changes($d);
+            if (@changes) {
+                print "  WARNING: current program changes are not in the new checkout; save them separately if needed.\n";
+                print '  ', ui_safe($_), "\n" for @changes;
+            }
+        }
+    }
     return 0 unless ui_yes('Perform the operation now? Services will be interrupted', 0);
     ui_section('EXECUTING TRANSACTION');
-    my ($ok, $status) = ui_step('Running verified transaction', sub {
+    my ($ok, $status, $error) = ui_step('Running verified transaction', sub {
         acquire(0);
         load_journal();
         fail('prepared transaction changed') unless $j->{state} eq 'STAGED' && same($j->{new_id},
             $expected->{new_id}) && same($j->{old_id}, $expected->{old_id})
             && $j->{head} eq $expected->{head};
-        my $now = ui_services();
-        fail('service inventory changed; repeat the plan') if @{$now->{block}};
-        for my $r (@start) {
-            my ($a, $b) = ($services->{roles}{$r}, $now->{roles}{$r});
-            fail("service status changed: $r") unless $a->{state} eq $b->{state}
-                && ($a->{unit}//'') eq ($b->{unit}//'') && $a->{after} eq $b->{after}
-                && $json->encode($a->{ports}) eq $json->encode($b->{ports});
-            if ($a->{manual}) {
-                fail('manual process identity changed') unless $b->{manual}
-                    && manual_probe_identity($a->{process}) eq manual_probe_identity($b->{process})
-                    && $json->encode($a->{manual_unit_guard}) eq $json->encode($b->{manual_unit_guard});
-            } elsif ($a->{unit_info}) {
-                fail('unit identity changed') unless $b->{unit_info}
-                    && unit_identity($a->{unit_info}) eq unit_identity($b->{unit_info})
-                    && same($a->{unit_info}{unit_sha}, $b->{unit_info}{unit_sha})
-                    && ($a->{unit_info}{KillMode}//'') eq ($b->{unit_info}{KillMode}//'');
-            }
-        }
         $manual_launch_dir = $services->{roles}{spider}{manual}?"$root/perl":'';
         ($spider_port, $web_port,
             $admin_port) = map { $probes->{$_}{port}//0 } qw(spider web admin);
         $probe_config = '';
         local $approved_services = $services;
+        local $approved_probes = $probes;
         my $status = execute_transaction();
         fail('transaction failed; inspect journal and recovery result') if $status;
         return 0;
     });
     close $lock if $lock;
     undef $lock;
-    ui_section('OPERATION RESULT');
+    ui_section('OPERATION RESULT',0);
     if ($ok && !$status && $j->{state} eq 'COMMITTED') {
+        $ui_outcome='success';
         ui_result('[ OK ] Operation completed successfully.');
         my $v = ui_revision($root);
+        if ($before) { ui_version_matrix(['Previous','Installed'],[$before,$v]); }
         print '  Installation: ', ui_safe($root), "\n  Branch: ", ui_safe($v->{branch}),
             "\n  Version/build: ", ui_safe($v->{describe}), "\n";
         my $tw = tree_work();
-        print "  Previous installation: $tw/old\n";
-        print "  Additional backup: $tw/backup/spider\n" if $j->{backup};
+        print (($j->{cleanup_status}//'') eq 'DONE' ? "  Temporary previous installation: removed\n" : "  Previous installation retained: $tw/old (cleanup pending)\n");
+        print "  Additional backup: ", ($j->{backup_path}//"$tw/backup/spider"), "\n" if $j->{backup};
         return 0;
     }
     ui_result('[FAIL] Operation did not complete.');
+    my $reason = $transaction_error || $error || 'Unknown transaction failure';
+    $reason =~ s/\s+\z//;
+    print '  Reason: ', ui_safe($reason), "\n";
     print '  Transaction state: ', ui_safe($j->{state}//'unknown'), "\n  Retained workspace: ",
         ui_safe($work), "\n" if $j;
     return 1;
 }
 
+sub update_dependencies {
+    my ($need_zip)=@_;
+    my $tools_ok = eval { tools_check(); zip_require() if $need_zip; 1 };
+    my $runtime_ok = eval { runtime_modules() };
+    return 1 if $tools_ok && $runtime_ok;
+    print "  Required tools or runtime modules are missing.\n";
+    if (!LIVE_ENABLED) { print "  Preview cannot install host packages.\n"; return 0; }
+    return 0 unless ui_yes('Install missing dependencies before proceeding?', 1);
+    my (undef, $actions) = install_distro(optional_read('/etc/os-release'));
+    my $state = manager_state_directory(1);
+    my $scratch = "$state/dependencies-".substr(random_token(),0,24);
+    mkdir($scratch,0700) or fail('create dependency workspace');
+    install_dependencies($actions, $scratch,$need_zip?1:0);
+    tools_check(); zip_require() if $need_zip;
+    fail('required runtime modules still missing under installation account') unless runtime_modules();
+    return 1;
+}
+
+# Advisory remote comparison, never changes installed Git or the transaction.
+# Use the same annotated-tag policy as staging; do not infer builds from hashes.
+sub ui_remote_versions {
+    my ($installed) = @_;
+    return owner_file_call(sub {ui_remote_versions($installed)},1) if !$fs_child && $owner;
+    my ($url) = source_urls();
+    my %rows = map {$_ => {branch=>$_, head=>'unknown', describe=>'unavailable', status=>'UNAVAILABLE'}} qw(mojo test);
+    my @refs;
+    for my $br (qw(mojo test)) {
+        my $head = remote_head($url,$br);
+        next unless $head;
+        $rows{$br}{head}=$head;
+        push @refs, "refs/heads/$br:refs/remotes/origin/$br";
+    }
+    return \%rows unless @refs;
+    # Capacity estimate is the same conservative estimate used for staging.
+    # The scratch checkout is removed before staging; it is not a backup.
+    my ($scratch, $scratch_id);
+    my $ok = eval {
+        my $g = inventory_sizes($root,0,0,nonpersistent_parts($root));
+        my $bytes=max_of(32*1048576,2*$g->{bytes});
+        my $inodes=max_of(256,2*$g->{inodes});
+        my ($mb,$mn)=capacity_margin($bytes,$inodes);
+        capacity_check($bytes+$mb,$inodes+$mn,0);
+        my $parent=dirname($root);
+        fail('remote preview parent is not writable') unless -w $parent;
+        require File::Temp;
+        $scratch=File::Temp::tempdir('.dxs-version-preview-XXXXXXXX',DIR=>$parent,CLEANUP=>0);
+        $scratch_id=ident($scratch) // fail('remote preview scratch missing');
+        local $ENV{TMPDIR}=$scratch;
+        local $ENV{TMP}=$scratch;
+        local $ENV{TEMP}=$scratch;
+        my $repo="$scratch/repo";
+        run('timeout','60',as_owner('git','init','--quiet',$repo));
+        run(git($repo,'remote','add','origin',$url));
+        run('timeout','600',as_owner('git','-c','core.hooksPath=/dev/null','-C',$repo,'fetch','--no-tags','--',$url,@refs));
+        for my $br (qw(mojo test)) {
+            my $row=$rows{$br};
+            next if $row->{head} eq 'unknown';
+            my $valid=eval {
+                fail('remote changed during preview') unless git_value($repo,'rev-parse',"refs/remotes/origin/$br") eq $row->{head};
+                run(git($repo,'checkout','--quiet','--detach',"refs/remotes/origin/$br"));
+                my $meta=import_version_tags($repo,$url,1);
+                $row->{describe}=$meta->{describe} if $meta;
+                $row->{status}=ui_version_status($repo,$installed,$row);
+                1;
+            };
+            print "REMOTE VERSION $br: $@" unless $valid;
+        }
+        1;
+    };
+    my $err=$@;
+    if (defined $scratch) {
+        # Scratch was created exclusively by this worker under the validated
+        # parent; no path from the remote repository is used as the rm target.
+        my $clean = eval {
+            fail('invalid remote preview scratch') unless dirname($scratch) eq dirname($root)
+                && basename($scratch) =~ /\A\.dxs-version-preview-[A-Za-z0-9_]+\z/;
+            fail('remote preview scratch identity changed') unless $scratch_id && same(ident($scratch),$scratch_id);
+            no_mounts($scratch);
+            run('rm', '-rf', '--one-file-system', '--', $scratch);
+            fail('remote preview scratch remains') if exists_path($scratch);
+            1;
+        };
+        print "REMOTE PREVIEW CLEANUP PENDING $scratch: $@" unless $clean;
+    }
+    print "REMOTE VERSION PREVIEW: $err" unless $ok;
+    return \%rows;
+}
+
+sub ui_version_status {
+    my ($repo,$old,$new)=@_;
+    return 'UNAVAILABLE' unless ($new->{head}//'') =~ /\A[0-9a-f]{40,64}\z/;
+    return 'UNKNOWN' unless ($old->{head}//'') =~ /\A[0-9a-f]{40,64}\z/;
+    my $change=($old->{branch}//'') ne ($new->{branch}//'');
+    return $change?'BRANCH CHANGE':'UP TO DATE' if $old->{head} eq $new->{head};
+    my $history=ui_compare_history($repo,$old->{head},$new->{head});
+    return 'UPDATE' if $history =~ /^Forward update/;
+    return 'DOWNGRADE' if $history =~ /^Older revision/;
+    return 'DIVERGED' if $history =~ /^Diverged revisions/;
+    return 'UNKNOWN';
+}
+
+sub ui_version_matrix {
+    my ($labels,$rows)=@_;
+    my @fields=map {
+        my ($version,$build)=($_->{describe}//'') =~ /\A(\d+(?:\.\d+)*)-(\d+)-g[0-9a-f]+\z/;
+        [$version//'unavailable',$build//'unavailable',$_->{branch}//'unknown',
+            ($_->{head}//'') =~ /\A[0-9a-f]{40,64}\z/ ? substr($_->{head},0,12):'unknown',$_->{status}//'-'];
+    } @$rows;
+    my @names=qw(Version Build Branch Commit Status);
+    my @widths=map {my $i=$_; my $w=length($labels->[$i]); for my $v (@{$fields[$i]}) {$w=length($v) if length($v)>$w;} max_of(14,$w)} 0..$#$labels;
+    my $line=sub {my ($name,@v)=@_; printf '  %-10s',$name; for my $i (0..$#v) {printf '  %-*s',$widths[$i],ui_safe($v[$i]);} print "\n";};
+    print "\n";
+    $line->('',@$labels);
+    $line->('----------',map {'-' x $_} @widths);
+    for my $i (0..$#names) {$line->($names[$i],map {$_->[$i]} @fields);}
+    print "\n";
+}
+
 sub ui_update_plan {
     my ($v) = @_;
-    my ($w, $existing) = ui_journal();
+    my (undef, $existing) = ui_journal();
     if ($existing && ($existing->{reconciliation}{status}//'') eq 'REVIEW_REQUIRED'
         && $existing->{state} eq 'ROLLED_BACK') {
         return 1 unless ui_reconciliation($existing);
-        ($w, $existing) = ui_journal();
+        (undef, $existing) = ui_journal();
     }
-    if ($existing && (($existing->{state}//'') !~ /\A(?:PLANNED|STAGED|COMMITTED|ROLLED_BACK)\z/ ||
-        ($existing->{reconciliation}{status}//'') eq 'REVIEW_REQUIRED')) {
-        ui_result('[WARNING] Previous transaction requires recovery or data review.');
-        print "  No new update can start until the previous transaction is safe.\n";
-        return 1;
-    }
-    ui_section('1. TARGET BRANCH', 0);
-    print "Select the branch to install:\n  [1] mojo\n  [2] test\n\n";
+    fail('previous transaction requires recovery through Restore') if $existing
+        && (($existing->{state}//'') !~ /\A(?:PLANNED|STAGED|COMMITTED|ROLLED_BACK)\z/
+            || ($existing->{reconciliation}{status}//'') eq 'REVIEW_REQUIRED');
+    ui_section('UPDATE SETTINGS');
+    my ($remote_ok,$remote_versions)=ui_step('Checking remote branch versions',sub {ui_remote_versions($v)});
+    $remote_versions ||= {map {$_=>{branch=>$_,status=>'UNAVAILABLE'}} qw(mojo test)};
+    ui_version_matrix(['Installed','Remote mojo','Remote test'],[$v,$remote_versions->{mojo},$remote_versions->{test}]);
+    print "  Remote source: ",ui_safe((source_urls())[0]),"\n  Remote values are advisory; the downloaded candidate is verified separately.\n";
+    print "  Some remote version metadata is unavailable (see technical log).\n"
+        if grep {($_->{describe}//'unavailable') eq 'unavailable'} values %$remote_versions;
     while (1) {
-        my $b = ui_ask('Target branch (mojo or test)',
-            $v->{branch} =~ /^(?:mojo|test)$/?$v->{branch}:'mojo');
-        return unless defined $b;
-        $b = 'mojo' if $b eq '1';
-        $b = 'test' if $b eq '2';
-        last if ($branch = $b) =~ /\A(?:mojo|test)\z/;
-        print "Choose 1 (mojo) or 2 (test).\n"
+        my $b = ui_ask('Target branch (mojo or test)', $v->{branch} =~ /\A(?:mojo|test)\z/ ? $v->{branch} : 'mojo');
+        return 0 unless defined $b;
+        $b = 'mojo' if $b eq '1'; $b = 'test' if $b eq '2';
+        if ($b =~ /\A(?:mojo|test)\z/) { $branch = $b; last; }
+        print "Choose mojo or test.\n";
     }
-    my ($ok, $heads) = ui_step('Checking remote revisions', sub{
-        my @h = map {remote_head($_, $branch)} @remote;
-        fail('no remote revision available') unless defined $h[0] || defined $h[1];
-        print "Remote revisions: ", $json->encode(\@h), "\n";
-        return \@h
+    $normalize_update = 1;
+    return 1 unless update_dependencies();
+    my ($ok, $audit) = ui_step('Checking access and tools', sub {
+        tools_check(); no_mounts($root);
+        for my $d (@persistent) { fail("missing/unsafe $d") unless -d "$root/$d" && !-l "$root/$d"; }
+        return normalization_preflight($root, 0);
     });
     return 1 unless $ok;
-    my ($a, $b) = @$heads;
-    my ($rok, $status) = ui_step('Comparing revisions', sub{
-        my $s = revision_status($root, $a, $b);
-        print "Revision result: $s\n";
-        return $s
-    });
-    return 1 unless $rok;
-    if ($status eq 'UP_TO_DATE') {
-        ui_section('ALREADY UP TO DATE');
-        print "  No services stopped. Installation unchanged.\n";
-        return 0
-    }
-    if (defined($a) && defined($b) && $a ne $b) {
-        print "WARNING: mirror differs from primary; it cannot be used as fallback for this revision.\n"
-    }
-    print "\nVERSION COMPARISON (before download)\n  Target branch: $branch\n  Target revision: ",
-        substr(($a//$b), 0, 12), "\n  Exact target build will be shown after download.\n";
-    ui_section('2. BACKUP AND SPACE');
-    print '  Installed: ', ui_safe($v->{branch}), ' / ', ui_safe($v->{describe}),
-        "\n  Target: $branch / ", substr(($a//$b), 0, 12), "\n\n";
-    if ($normalize_update) {
-        my ($aok, $audit) = ui_step('Auditing ownership and access', sub {
-            normalization_preflight($root, 0)
-        });
-        return 1 unless $aok;
-        printf "  Entries: %d   Different ownership: %d\n", $audit->{total}, $audit->{different};
-        print "  The new tree will use the confirmed account; the original is retained unchanged.\n";
-        print "  Standard new code modes: 2775 / 0664 / 0775.\n";
-        print "  Existing data permissions will not be widened; ACLs and private modes retained.\n";
-        return 0 unless ui_yes('Normalize ownership and permissions in the new installation?', 0);
-        if ($audit->{not_preservable}) {
-            print "  An exact additional backup cannot preserve mixed ownership as SYSOP.\n";
-            print "  The full original tree will still be retained for rollback.\n";
-            return 0 unless ui_yes('Continue without an additional backup?', 0);
-            $backup = 0;
-        } else {
-            $backup = ui_yes('Create an additional backup? (Recommended)', 1);
-        }
+    print "  Candidate ownership and permissions will always be normalized.\n";
+    print "  Original installation remains unchanged until activation; personal HOME files are preserved.\n";
+    if ($audit->{not_preservable}) {
+        print "  Exact optional backup unavailable with mixed ownership; save any required data separately.\n";
+        $backup = 0;
     } else {
-        $backup = ui_yes('Create an additional backup? (Recommended)', 1);
-    }
-    return unless defined $backup;
-    my ($t) = ui_step('Checking installation', sub{
-        tools_check();
-        no_mounts($root);
-        if ($normalize_update) { normalization_preflight($root, $backup); }
-        else { owner_tree_preflight($root); }
-        for my $d(@persistent) {
-            fail("missing/unsafe $d") unless -d "$root/$d" && ! -l "$root/$d"
+        $backup = ui_yes('Create an additional backup?', 1);
+        return 0 unless defined $backup;
+        if ($backup) {
+            my $dir = eval { sysop_backup_base() };
+            if (!$dir) {
+                my $err=$@; $err =~ s/\s+\z//;
+                ui_result('[WARNING] '.ui_safe($err));
+                return 0 unless ui_yes('Continue without additional backup?',0);
+                $backup=0;
+            } else {
+                return 1 unless update_dependencies(1);
+                print '  Backup directory: ', ui_safe($dir), " (ZIP)\n";
+            }
         }
-        return 1
-    });
-    unless ($t) {
-        print "  Installation check failed. Review the complete audit in the technical log.\n";
-        return 1;
     }
-    my ($cok, $c) = ui_step('Calculating disk space', sub{
-        ui_capacity(1)
-    });
-    ui_capacity_table($c) if $cok;
-    ui_section('3. SERVICES');
-    my ($sok, $s) = ui_step('Detecting services', sub{
-        ui_services()
-    });
-    my $probes = {};
-    if ($sok) {
-        ui_service_table($s);
-        print "\n";
-        $probes = ui_probe_preview($s);
-    }
-    return 1 if LIVE_ENABLED && (!$sok || !ui_probes_complete($s, $probes));
-    ui_section('4. UPDATE PREPARATION PLAN');
-    print '  Installation: ', ui_safe($root), "\n  Current: ", ui_safe($v->{branch}), ' / ',
-        ui_safe($v->{describe}), "\n  Target: $branch / ", substr(($a//$b), 0, 12), "\n\n";
-    ui_capacity_table($c) if $cok;
-    print "\n";
-    ui_service_table($s) if $sok;
-    my ($dok, $dirty) = ui_step('Checking local files', sub{
-        my $d = local_changes($root);
-        print "LOCAL CHANGES ", $json->encode([split /\0/, $d]), "\n";
-        return $d
-    });
+    my ($cok, $c) = ui_step('Checking available space', sub {ui_capacity(1)});
+    return 1 unless $cok;
+    ui_capacity_table($c);
+    return 1 unless $c->{fits};
+    my ($sok, $services) = ui_step('Detecting running services', sub {ui_services()});
+    return 1 unless $sok;
+    ui_service_table($services);
+    return 1 if @{$services->{block}};
+    my $probes = ui_probe_preview($services);
+    return 1 unless ui_probes_complete($services, $probes);
+    my ($dok, $dirty) = ui_step('Reading local changes (information only)', sub {installed_git_changes($root)});
     return 1 unless $dok;
     my @tracked = ui_tracked_changes($dirty);
-    $allow_dirty = 1; # ordinary ignored/untracked files stay in the original tree
     if (@tracked) {
-        print "\n  WARNING: ",
-            ($dirty eq 'NO_GIT'?'Installed tree has no Git metadata; local program changes cannot be checked.':'Locally modified versioned program files will be replaced.'), "\n  The original tree is retained. See technical log for details.\n";
-        $allow_dirty = ui_yes('Continue with repository program files?', 0);
-        unless ($allow_dirty) {
-            print "Cancelled. No services stopped.\n";
-            return
-        }
+        print "  WARNING: local program changes or unavailable Git metadata.\n";
+        print "  Program files will come from the new repository; original tree removed after success.\n";
+        print {$ui_log} 'LOCAL CHANGES ', $json->encode(\@tracked), "\n" if $ui_log;
     }
-    print "\n  Configuration and user data will be preserved.\n  Program files and data/ will be replaced from the repository.\n  Original installation retained for rollback.\n  Additional backup: ", ($backup?'YES':'NO'), "\n\n  The updater will automatically:\n    1. Stop the appropriate running services.\n    2. Preserve data, check databases and create backup if selected.\n    3. Activate the new installation.\n    4. Restart the appropriate services and verify.\n    5. Restore the original if verification fails.\n\n  No manual service stop or restart is required for running services.\n";
-    print "  PREVIEW ONLY: no services will be stopped.\n" unless LIVE_ENABLED;
-    print "  Service blockers above must be resolved before activation.\n" if $sok
-        && @{$s->{block}};
-    unless ($t && $cok && $c->{fits} && $sok) {
-        print "Preparation blocked by failed checks. No services stopped.\n";
-        return 1
-    }
-    if (!ui_yes('Download and verify candidate now? (No downtime)', 0)) {
-        print "Cancelled. No services stopped, no candidate downloaded.\n";
-        return
-    }
-    ui_section('5. DOWNLOADING CANDIDATE');
-    my ($staged) = ui_step('Preparing verified Git candidate', sub{
+    $allow_dirty = 1; # explicit confirmation below includes this policy
+    print "  Preserve local, local_data, local_cmd, filter, connect, scripts.\n";
+    print "  Replace program files, data/ and .git from a new checkout.\n";
+    return 0 unless ui_yes('Prepare new installation (no downtime)?', 1);
+    my ($staged) = ui_step('Downloading fresh Git candidate', sub {
         local @ENV{qw(TMPDIR TEMP TMP)};
         fail('root required for staging') unless $> == 0;
-        my @now = ui_tracked_changes(local_changes($root));
-        fail('versioned file status changed; review plan again') unless join("\0",
-            @now) eq join("\0",
-            @tracked);
-        acquire(1);
-        rollover_workspace();
-        prepare();
-        return 1
+        acquire(1); rollover_workspace(); prepare(); return 1;
     });
-    close $lock if $lock;
-    undef $lock;
-    if ($staged && $j && $j->{state} eq 'STAGED') {
-        ui_section('6. CANDIDATE READY - VERIFIED UPDATE COMPARISON');
-        printf "  %-16s %-25s %s\n", '', 'INSTALLED', 'TARGET';
-        printf "  %-16s %-25s %s\n", 'Branch', ui_safe($v->{branch}), $j->{branch};
-        printf "  %-16s %-25s %s\n", 'Version/build', ui_safe($v->{describe}),
-            ui_safe($j->{git_version_metadata}{describe}//'unavailable');
-        printf "  %-16s %-25s %s\n", 'Revision', substr(ui_safe($v->{head}), 0, 12),
-            substr($j->{head},
-            0, 12);
-        my ($relok, $rel) = ui_step('Checking revision history', sub{
-            ui_compare_history(tree_work()."/candidate", $v->{head}, $j->{head})
-        });
-        $rel = 'Same revision - branch change only'
-        if $relok && $rel eq 'Same revision' && $v->{branch} ne $j->{branch};
-        print "  ", ($relok?$rel:'Revision relationship not verified'), "\n";
-        print "\n  Source: ", ui_safe($j->{remote}), "\n";
-        print {$ui_log} "Candidate workspace: $work\n";
-        my ($ck, $cap) = ui_step('Rechecking space after download', sub{
-            ui_capacity(0)
-        });
-        ui_capacity_table($cap) if $ck;
-        print "\n  Backup: ", ($backup?'YES':'NO'), "\n";
-        ui_service_table($s);
-        if (LIVE_ENABLED) {
-            return ui_execute_staged($s, $probes, {%$j}) if $ck && $cap->{fits};
-            ui_result('[FAIL] Capacity check did not pass. No services stopped.');
-            return 1;
-        }
-        ui_result('[SKIPPED] Stop services, migrate, activate, restart and verify: production disabled.');
-        print "\n", ('-' x 62), "\n PREPARATION COMPLETE\n", ('-' x 62), "\n\n";
-        print "  Candidate verified and retained.\n  Installed version unchanged.\n  No services stopped.\n";
-        print "  Technical log: $ui_logpath\n" if $ui_logpath;
-        return ($ck && $cap->{fits}) ? 0 : 1;
-    } elsif ($staged) {
-        print "No candidate needed. Installation unchanged.\n";
-        return 0
-    } else {
-        print "Preparation failed; inspect the technical log. No services stopped.\n";
-        return 1
+    close $lock if $lock; undef $lock;
+    return 1 unless $staged && $j && $j->{state} eq 'STAGED';
+    ui_section('CANDIDATE READY');
+    my $target={branch=>$j->{branch},head=>$j->{head},describe=>$j->{git_version_metadata}{describe}};
+    $target->{status}=ui_version_status(tree_work().'/candidate',$v,$target);
+    ui_version_matrix(['Installed','Target'],[$v,$target]);
+    print '  Source: ', ui_safe($j->{remote}), "\n";
+    if ($j->{dxvars_plan}) {
+        my $m=$j->{dxvars_plan};
+        print "\n  DXVars.pm reconstruction: ",$m->{preserved}," existing assignments preserved; ",scalar(@{$m->{added}})," new defaults to include.\n";
+        print "  Missing: ",join(', ',@{$m->{added}}),"\n" if @{$m->{added}};
     }
+    if (!LIVE_ENABLED) {
+        $ui_outcome='preview';
+        print "  Preview complete. Candidate retained; no services stopped.\n";
+        return 0;
+    }
+    return ui_execute_staged($services, $probes, {%$j},$v);
 }
 
 # ==========================================================================
@@ -6232,7 +7658,7 @@ sub install_distro {
 sub install_dependency_commands {
     my ($actions) = @_;
     my @rpm=qw(
-        git curl gzip coreutils procps-ng rsync tar util-linux perl gcc make perl-TimeDate
+        git curl gzip unzip coreutils procps-ng rsync tar util-linux perl perl-TimeDate
         perl-Time-HiRes perl-Curses perl-Net-Telnet perl-Data-Dumper perl-DB_File
         perl-ExtUtils-MakeMaker perl-Digest-MD5 perl-Digest-SHA perl-IO-Compress
         perl-Net-CIDR-Lite perl-App-cpanminus perl-JSON perl-JSON-XS perl-Mojolicious
@@ -6240,7 +7666,7 @@ sub install_dependency_commands {
         perl-DBD-MariaDB
     );
     my @deb=qw(
-        perl git rsync curl iproute2 gzip procps tar coreutils util-linux build-essential
+        perl git rsync curl iproute2 gzip unzip procps tar coreutils util-linux libio-compress-perl
         cpanminus libssl-dev zlib1g-dev libtimedate-perl libnet-telnet-perl libcurses-perl
         libdigest-sha-perl libdata-dumper-simple-perl libjson-perl libmojolicious-perl
         libdata-structure-util-perl libmath-round-perl libev-perl libjson-xs-perl
@@ -6330,8 +7756,8 @@ sub install_locator_center {
 }
 
 sub install_perl_literal {
-    my ($value) = @_;
-    fail('empty or invalid configuration value') unless defined($value) && length($value)
+    my ($value, $optional) = @_;
+    fail('empty or invalid configuration value') unless defined($value) && ($optional || $value =~ /\S/)
         && $value !~ /[\x00-\x1f\x7f]/;
     $value =~ s/([\\'])/\\$1/g;
     return "'$value'";
@@ -6353,12 +7779,14 @@ sub install_configure_candidate {
     my $node = install_callsign($cfg->{node});
     my $sysop = install_callsign($cfg->{sysop});
     fail('node and SYSOP callsigns must differ') if $node eq $sysop;
-    my ($q, $lat, $lon) = install_locator_center($cfg->{locator});
+    my ($q, $lat, $lon) = ('', undef, undef);
+    ($q, $lat, $lon) = install_locator_center($cfg->{locator}) if length($cfg->{locator}//'');
     my %v = (mycall => install_perl_literal($node), myalias => install_perl_literal($sysop),
         myname => install_perl_literal($cfg->{name}),
-        myemail => install_perl_literal($cfg->{email}),
-        mylocator => install_perl_literal($q), myqth => install_perl_literal($cfg->{qth}),
-        mylatitude => sprintf('%.8f', $lat), mylongitude => sprintf('%.8f', $lon));
+        myemail => install_perl_literal($cfg->{email}, 1),
+        mylocator => install_perl_literal($q, 1), myqth => install_perl_literal($cfg->{qth}, 1),
+        mylatitude => defined($lat)?sprintf('%.8f', $lat):'undef',
+        mylongitude => defined($lon)?sprintf('%.8f', $lon):'undef');
     my $file = "$tree/perl/DXVars.pm.issue";
     fail('missing DXVars template') unless -f $file && !-l $file;
     my $s = read_file($file);
@@ -6554,7 +7982,8 @@ sub install_create_accounts {
 }
 
 sub install_dependencies {
-    my ($actions, $scratch) = @_;
+    my ($actions, $scratch,$need_zip) = @_;
+    $need_zip=1 unless defined $need_zip;
     fail('dependency workspace must be private') unless -d $scratch && !-l $scratch
         && (stat($scratch))[4] == 0 && !((stat($scratch))[2]&0077);
     local $ENV{TMPDIR} = $scratch;
@@ -6562,6 +7991,17 @@ sub install_dependencies {
     local $ENV{TMP} = $scratch;
     local $ENV{PERL_CPANM_HOME} = "$scratch/cpanm";
     local $ENV{DEBIAN_FRONTEND} = 'noninteractive';
+    my $ready = eval {
+        tools_check(); zip_require() if $need_zip;
+        my @missing = missing_runtime_modules([]);
+        fail('missing runtime modules: '.join(',', @missing)) if @missing;
+        1;
+    };
+    if ($ready) { print "Existing dependencies verified; no package installation needed\n"; return 1; }
+    my $why = $@;
+    print "Dependencies need attention: $why";
+    fail('automatic package installation is not configured for this distribution; install the missing dependencies and retry')
+        unless defined($actions) && @$actions;
     my $commands = install_dependency_commands($actions);
     for my $cmd (@$commands) {
         fail("missing package manager $cmd->[0]") unless find_tool($cmd->[0]);
@@ -6578,7 +8018,7 @@ sub install_dependencies {
     }
     @missing = missing_runtime_modules([]);
     fail('DXSpider Perl modules still missing: '.join(',', @missing)) if @missing;
-    tools_check();
+    tools_check(); zip_require() if $need_zip;
     return 1;
 }
 
@@ -6865,7 +8305,12 @@ sub install_service_preflight {
     fail('installation destination already occupied') if exists_path($cfg->{destination});
     for my $p (all_pids()) {
         my $q = proc_info($p) or next;
-        fail('existing DXSpider process detected') if manual_candidate($q);
+        next unless manual_candidate($q);
+        if (isolated_foreign_process($q)) {
+            print "INSTALL PREFLIGHT: separate PID/mount/network namespaces; ignoring DXSpider PID $p for native process guard\n";
+            next;
+        }
+        fail("existing DXSpider process detected (PID $p)");
     }
     # Manual installations also must not collide with a configured standard unit.
     for my $role (@start) {
@@ -6874,6 +8319,7 @@ sub install_service_preflight {
             && ($v->{LoadState}//'') eq 'not-found' && unit_stopped($v);
     }
     fail('standard service file already exists') if exists_path(install_unit_path());
+    ensure_protected_parents(dirname(install_unit_path()), 0) if $cfg->{startup} eq 'systemd';
     for my $l (tcp_listeners()) {
         fail('Telnet port already in use') if $l->{port} == $cfg->{port};
         fail('DXSpider internal port already in use') if $l->{port} == 27754;
@@ -6905,17 +8351,10 @@ sub install_start_systemd {
     fail('fresh service requires initialized database') unless $plan->{state} eq 'DATABASE_READY';
     my $path = install_unit_path();
     my $dir = dirname($path);
-    my $p = $dir;
-    while (1) {
-        my @s = lstat($p);
-        fail('untrusted service directory') unless @s && S_ISDIR($s[2]) && $s[4] == 0
-            && !($s[2]&0022);
-        last if $p eq '/';
-        $p = dirname($p);
-    }
     my $v = unit_info('spider', install_service_name());
     fail('service already exists; not replaced') unless !exists_path($path) && $v->{ok}
         && ($v->{LoadState}//'') eq 'not-found' && unit_stopped($v);
+    ensure_protected_parents($dir, 1);
     my $raw = install_service_text($cfg, $root);
     my $temp = "$dir/.dxs-manager-".substr(random_token(), 0, 24).'.unit';
     write_file($temp, $raw);
@@ -7041,7 +8480,7 @@ sub install_finish_startup {
 # An occupied global command is preserved and reported, never overwritten.
 sub install_aux_links {
     my ($physical, $dir, $alias) = @_;
-    protected_ancestors($dir);
+    ensure_protected_parents($dir, 1);
     fail('canonical alias changed') unless (realpath($alias)//'') eq $physical;
     my %helpers = ('dx' => 'console.pl');
     opendir my $dh, "$physical/perl" or fail('cannot inspect console helpers');
@@ -7129,10 +8568,22 @@ sub install_execute {
 }
 
 sub install_required_input {
-    my ($prompt, $default, $validator) = @_;
+    my ($prompt, $default, $validator, $optional) = @_;
     while (1) {
-        my $v = ui_ask($prompt, $default);
+        # An empty line is input; only EOF cancels. Preserve defaults.
+        my $v;
+        if (defined $default) { $v = ui_ask($prompt, $default); }
+        else {
+            print "\n$prompt: ";
+            $v = <STDIN>;
+            if (defined $v) { chomp $v; $v =~ s/\r$//; }
+        }
         return undef unless defined $v;
+        if ($v !~ /\S/ && $v !~ /[\x00-\x1f\x7f]/) {
+            return '' if $optional;
+            print "  Required value. Please try again.\n";
+            next;
+        }
         my $ok = eval { $validator ? $validator->($v) : (length($v)
             && $v !~ /[\x00-\x1f\x7f]/ ? $v : fail('invalid value')) };
         return $ok if defined($ok) && !$@;
@@ -7169,18 +8620,24 @@ sub ui_install {
         unless $_[0] =~ /\A(?:mojo|test)\z/; return $_[0]}); return 0 unless defined $c{branch};
     $root = $c{destination};
     ui_open_log('install');
-    my ($os, $actions) = install_distro(optional_read('/etc/os-release'));
-    print {$ui_log} 'Distribution actions: ', $json->encode(install_dependency_commands($actions)),
-        "\n";
+    my $os_text = optional_read('/etc/os-release');
+    my ($os, $actions) = eval { install_distro($os_text) };
+    if (!defined $actions) {
+        ($os) = $os_text =~ /^PRETTY_NAME="?([^"\n]+)"?$/m;
+        $os //= 'Unknown distribution';
+        print "  Automatic package installation is not configured for this distribution.\n";
+        print "  Installation is possible if required tools and modules are already present.\n";
+    }
+    print {$ui_log} 'Distribution actions: ', $json->encode(defined($actions)
+        ? install_dependency_commands($actions) : []), "\n";
     ui_section('DXCLUSTER CONFIGURATION');
     for my $item (['node', 'DXCluster node callsign', \&install_callsign], ['sysop',
         'SYSOP callsign',
         sub {my $a = install_callsign($_[0]); fail('must differ from node') if $a eq $c{node};
-        return $a}], ['name', 'SYSOP name'], ['email', 'Email address'], ['locator',
-        'Six-character Maidenhead locator', sub {return (install_locator_center($_[0]))[0]}],
-        ['qth',
-        'QTH']) {
-        $c{$item->[0]} = install_required_input($item->[1], undef, $item->[2]); return 0
+        return $a}], ['name', 'SYSOP name'], ['email', 'Email address', undef, 1], ['locator',
+        'Six-character Maidenhead locator', sub {return (install_locator_center($_[0]))[0]}, 1],
+        ['qth', 'QTH', undef, 1]) {
+        $c{$item->[0]} = install_required_input($item->[1], undef, $item->[2], $item->[3]); return 0
             unless defined $c{$item->[0]};
     }
     $c{port} = install_required_input('IPv4 Telnet port', '7300', sub {fail('invalid port')
@@ -7198,7 +8655,8 @@ sub ui_install {
     printf "  %-18s %s\n", 'Branch:', $c{branch};
     printf "  %-18s %s\n", 'Telnet port:', $c{port};
     printf "  %-18s %s\n", 'Startup:', $c{startup};
-    print "\n  Latitude/longitude use the locator centre (DXBearing formula).\n  Exact download size will be measured after cloning.\n";
+    print length($c{locator}) ? "\n  Latitude/longitude use the locator centre (DXBearing formula).\n" : "\n  No locator supplied; latitude/longitude remain undefined. Configure them later.\n";
+    print "  Exact download size will be measured after cloning.\n";
     print "  Only candidate preparation is enabled. No accounts, packages,\n  symlinks, databases or services will be created on the host.\n" unless LIVE_ENABLED;
     my $managed = eval { install_parent_plan($c{destination}, $home, @pw?$pw[2]:undef); 1 };
     if (!$managed) {
@@ -7213,10 +8671,24 @@ sub ui_install {
         print "  DXWeb and DXWeb Admin are not installed by this operation.\n  Packages and accounts created during installation are retained on failure.\n";
         return 0 unless ui_yes('Perform clean installation now?', 0);
         ui_section('INSTALLING DXSPIDER');
-        my ($ok, $result) = ui_step('Running clean installation', sub {install_execute(\%c, $home,
+        my ($ok, $result, $error) = ui_step('Running clean installation', sub {install_execute(\%c, $home,
             $actions)});
-        ui_section('INSTALLATION RESULT');
-        return 1 unless $ok;
+        ui_section('INSTALLATION RESULT', 0);
+        unless ($ok) {
+            $error //= 'Unknown installation error';
+            $error =~ s/\s+\z//;
+            ui_result('[FAIL] Installation did not complete');
+            print '  Reason: ', ui_safe($error), "\n";
+            print '  Installation path: ', (exists_path($c{destination})?'PRESENT':'ABSENT'), "\n";
+            print '  Canonical /spider: ', (exists_path('/spider')?'PRESENT':'ABSENT'), "\n";
+            my $pending = eval {install_pending_read(manager_state_directory(0))};
+            if ($@) { print "  Recovery status: UNKNOWN; inspect technical log\n"; }
+            elsif ($pending) { print "  Recovery status: pending installation journal; use Restore\n"; }
+            else { print "  Recovery status: no pending installation journal\n"; }
+            print "  Packages/accounts already created, if any, are retained.\n";
+            return 1;
+        }
+        $ui_outcome='success';
         ui_result('[ OK ] DXSpider installed successfully');
         print '  Installation: ', ui_safe($c{destination}), "\n";
         print '  Version/build: ', ui_safe($result->{prepared}{describe}), "\n";
@@ -7234,6 +8706,7 @@ sub ui_install {
     print '  Verified candidate version: ', ui_safe($result->{describe}), "\n";
     print '  Candidate size: ', ui_gib($result->{bytes}), "\n";
     print '  Private staging directory: ', ui_safe($result->{path}), "\n";
+    $ui_outcome='preview';
     ui_result('[SKIPPED] System installation is not enabled.');
     return 0;
 }
@@ -7242,25 +8715,38 @@ sub ui_install {
 # 20. Interactive entry point
 # ==========================================================================
 
+sub ui_finish {
+    my ($status) = @_;
+    my $label = $status ? 'OPERATION FAILED'
+        : $ui_outcome eq 'success' ? 'OPERATION COMPLETED SUCCESSFULLY'
+        : $ui_outcome eq 'preview' ? 'PREVIEW COMPLETED - NO ACTIVATION'
+        : 'OPERATION CANCELLED';
+    ui_section($label, 0);
+    print {$ui_log} "RESULT exit=$status finished=", time, "\n" if $ui_log;
+    print "  Operation log: $ui_logpath\n" if $ui_logpath;
+    return $status;
+}
+
 sub interactive {
     print "\n==============================================================\n";
-    print " DXSpider Manager ", VERSION, " - Installation, update and restore\n";
+    print " DXSpider Manager ", VERSION, " - Installation, update, backup and restore\n";
     print "==============================================================\n";
-    print LIVE_ENABLED ? " LIVE - explicit confirmation required\n" : " PREVIEW - preparation only\n";
+    print LIVE_ENABLED ? " LIVE\n" : " PREVIEW - preparation only\n";
     my ($os) = optional_read('/etc/os-release') =~  /^PRETTY_NAME="?([^"\n]+)"?$/m;
     print ' OS: ', ui_safe($os // 'unknown'), "\n Perl: $^V\n";
 
     while (1) {
         ui_section('MAIN MENU');
         print "  [I] Install DXSpider\n  [U] Update DXSpider\n";
-        print "  [R] Restore previous installation or backup\n  [Q] Quit\n\n";
+        print "  [B] Backup DXSpider\n  [R] Restore previous installation or backup\n  [Q] Quit\n\n";
         my $a = ui_ask('Select operation', 'U');
         return 0 if !defined($a) || $a =~  /^q$/i;
-        unless ($a =~  /^[iur]$/i) {
+        unless ($a =~  /^[iubr]$/i) {
             print "Invalid option.\n";
             next;
         }
-        my $action = $a =~  /^i$/i ? 'install' : $a =~  /^u$/i ? 'update' : 'restore';
+        $ui_outcome='cancelled';
+        my $action = $a =~ /^i$/i ? 'install' : $a =~ /^u$/i ? 'update' : $a =~ /^b$/i ? 'backup' : 'restore';
         my $state_dir;
         my $pending;
         my $pending_ok = eval {
@@ -7269,8 +8755,8 @@ sub interactive {
             1;
         };
         if (!$pending_ok) {
-            ui_result('[FAIL] '.ui_safe($@));
-            return 1;
+            ui_result('[FAIL] '.ui_safe($@ =~ s/[\r\n]+\z//r));
+            return ui_finish(1);
         }
         if ($pending) {
             $root = $pending->{destination};
@@ -7294,10 +8780,9 @@ sub interactive {
                 });
                 print "  Recovery result: $status\n" if $ok;
                 $r = $ok?0:1;
+                $ui_outcome='success' if $ok;
             } else { $r = 0; }
-            print {$ui_log} "RESULT exit=$r finished=", time, "\n";
-            print "  Operation log: $ui_logpath\n";
-            return $r;
+            return ui_finish($r);
         }
         ui_section('SELECT INSTALLATION');
         print "Detecting DXSpider installations...\n";
@@ -7306,12 +8791,10 @@ sub interactive {
             my $r = 0;
             my $ok = eval { $r = ui_install(@found); 1 };
             if (!$ok) {
-                ui_result('[FAIL] '.ui_safe($@));
+                ui_result('[FAIL] '.ui_safe($@ =~ s/[\r\n]+\z//r));
                 $r = 1;
             }
-            print {$ui_log} "RESULT exit=$r finished=", time, "\n" if $ui_log;
-            print "  Operation log: $ui_logpath\n" if $ui_logpath;
-            return $r;
+            return ui_finish($r);
         }
         if ($action eq 'restore') {
             my %seen = map {$_ => 1} @found;
@@ -7344,8 +8827,8 @@ sub interactive {
                 fail('installation identity is ambiguous or incompatible') if @{$info->{errors}};
                 if (!$confirmed) {
                     print {$ui_log} "RESULT cancelled during identity confirmation\n";
-                    print "  Cancelled. No installation changes made.\n  Operation log: $ui_logpath\n";
-                    return 0;
+                    print "  Cancelled. No installation changes made.\n";
+                    return ui_finish(0);
                 }
                 my $now = identity_stat("$selected/perl/cluster.pl", 0);
                 fail('cluster.pl identity changed during selection') unless $now
@@ -7357,7 +8840,9 @@ sub interactive {
             }
             if ($action eq 'restore') {
                 $result = ui_restore();
-            }  else {
+            } elsif ($action eq 'backup') {
+                $result=ui_backup();
+            } else {
                 my ($read_ok, $v) = ui_step('Reading installed Git version', sub {
                     my $version = ui_revision($root);
                     print $json->encode($version), "\n";
@@ -7374,12 +8859,10 @@ sub interactive {
             1;
         };
         if (!$ok) {
-            ui_result('[FAIL] ' . ui_safe($@));
+            ui_result('[FAIL] ' . ui_safe($@ =~ s/[\r\n]+\z//r));
             $result = 1;
         }
-        print {$ui_log} "RESULT exit=$result finished=", time, "\n" if $ui_log;
-        print "  Operation log: $ui_logpath\n" if $ui_logpath;
-        return $result;
+        return ui_finish($result);
     }
 }
 
@@ -7388,14 +8871,152 @@ sub interactive {
 # 21. Command line help and dispatch
 # ==========================================================================
 
+# Read-only compatibility audit. Run all independent checks without staging,
+# acquiring a transaction lock, changing services, or authorizing activation.
+sub compatibility_check {
+    fail('root required for complete compatibility check') unless $> == 0;
+    fail('compatibility check must not enable activation') if LIVE_ENABLED;
+    my $selected = ui_installation($installation);
+    fail('not a configured DXSpider installation') unless defined $selected;
+    $root = $selected;
+    $fixture = 0;
+    $work = undef;
+    $j = undef;
+    my ($blocks, $deferred) = (0, 0);
+    my $report = sub {
+        my ($state, $label, $message) = @_;
+        ++$blocks if $state eq 'BLOCK';
+        ++$deferred if $state eq 'DEFERRED';
+        print "[$state] $label", length($message//'') ? ': '.ui_safe($message) : '', "\n";
+    };
+    my $check = sub {
+        my ($label, $cb) = @_;
+        my $result;
+        my $ok = eval { $result = $cb->(); 1 };
+        if (!$ok) { my $err = $@; chomp $err; $report->('BLOCK', $label, $err); return; }
+        $report->('PASS', $label, '');
+        return $result;
+    };
+    print 'DXSpider Manager ', VERSION, " COMPATIBILITY CHECK\nInstallation: $root\n";
+    print "No service stop/start, Git download, transaction or installation writes. Local endpoint probes may create normal service log entries.\n";
+    $check->('Protected manager state', sub {
+        my $d = manager_state_directory(0);
+        fail('pending clean installation requires recovery') if defined($d) && install_pending_read($d);
+        return 1;
+    });
+    my ($inv, $ib);
+    my $info = $check->('Identity inventory', sub {
+        ($inv, $ib) = service_inventory();
+        return installation_identity($root, $inv, $ib);
+    });
+    if ($info) {
+        identity_table($info);
+        print 'Startup: ', ui_safe($info->{startup}), ' PID=', ($info->{pid}//'-'), "\n";
+        print 'Account HOME: ', ui_safe($info->{home}), "\n";
+        $report->('BLOCK', 'Identity/control', $_) for @{$info->{errors}};
+        $report->('PASS', 'Identity/control', 'matching verified identities') unless @{$info->{errors}};
+    }
+    my $layout_ok;
+    if ($info && $info->{target}) {
+        $layout_ok = $check->('Physical path, account and transaction ancestry', sub {
+            $root = validate_root($root, 0, $info->{target});
+            return 1;
+        });
+    } else { $report->('DEFERRED', 'Filesystem checks', 'no resolved account'); }
+    if ($layout_ok) {
+        $check->('Required tools', sub { tools_check(); return 1; });
+        $check->('Persistent directories and mount boundaries', sub {
+            no_mounts($root);
+            for my $d (@persistent) { fail("missing/unsafe $d") unless -d "$root/$d" && !-l "$root/$d"; }
+            fail('missing or unsafe DXVars.pm') unless -f "$root/local/DXVars.pm" && !-l "$root/local/DXVars.pm";
+            return 1;
+        });
+        $check->('Previous transaction', sub {
+            my ($w, $old) = ui_journal();
+            if ($old) {
+                my $state = $old->{state}//'unknown';
+                print "Existing transaction: ", ui_safe($state), "\n";
+                fail('previous transaction requires recovery/reconciliation')
+                    if $state !~ /\A(?:PLANNED|STAGED|COMMITTED|ROLLED_BACK)\z/
+                    || ($old->{reconciliation}{status}//'') eq 'REVIEW_REQUIRED';
+            }
+            return 1;
+        });
+        my $a = $check->('Ownership and access (candidate normalization)', sub { normalization_preflight($root, 0) });
+        if ($a && $a->{not_preservable}) {
+            $report->('DEFERRED', 'Additional exact backup', 'mixed ownership; original tree remains available for rollback');
+        }
+        $check->('Installed Git and local modifications', sub {
+            my $v = ui_revision($root);
+            print 'Revision: ', ui_safe($v->{branch}), ' ', ui_safe($v->{describe}), ' ', ui_safe($v->{head}), "\n";
+            my $d = installed_git_changes($root);
+            my @tracked = ui_tracked_changes($d);
+            $report->('DEFERRED', 'Local changes', scalar(@tracked).' tracked entries require operator review') if @tracked;
+            return 1;
+        });
+        my $modules = eval {runtime_modules()};
+        $report->($modules ? 'PASS' : 'DEFERRED', 'DXSpider runtime modules under installation account',
+            $modules ? '' : 'missing modules must be installed before staging');
+        $backup = 0;
+        $check->('Estimated space and inodes without additional backup', sub {
+            my $c = ui_capacity(1); ui_capacity_table($c);
+            fail('insufficient estimated capacity') unless $c->{fits}; return 1;
+        });
+        $backup = 1;
+        my $cap = eval { ui_capacity(1) };
+        if ($cap) {
+            ui_capacity_table($cap);
+            $report->($cap->{fits} ? 'PASS' : 'DEFERRED', 'Estimated capacity with optional backup', $cap->{fits} ? '' : 'insufficient; optional backup cannot be selected');
+        } else { my $err = $@; chomp $err; $report->('DEFERRED', 'Capacity with optional backup', $err); }
+        $backup = 0;
+    }
+    if ($inv) {
+        for my $r (@start) {
+            my $v = $inv->{$r};
+            print 'UNIT ', $r, ' ', $json->encode({map {$_ => $v->{$_}} qw(name LoadState ActiveState MainPID User Group KillMode NeedDaemonReload ExecStart ControlGroup)}), "\n";
+        }
+        my $s = $check->('Service and listener inventory', sub { ui_services($inv, $ib) });
+        if ($s) {
+            my %verified;
+            my $engine_deferred = 0;
+            ui_service_table($s);
+            $report->('BLOCK', 'Service policy', $_) for @{$s->{block}};
+            for my $r (@start) {
+                my $o = $s->{roles}{$r};
+                next if $o->{after} =~ /\A(?:Remain stopped|SKIPPED)/;
+                if ($o->{after} eq 'BLOCKED') { next; }
+                my $p = eval { select_service_probe($r, $o) };
+                if ($p) { $verified{$r} = $p; $report->('PASS', "Endpoint $r:$p->{port}", 'owned listener and functional response'); }
+                else { $report->('BLOCK', "Endpoint $r", $@ || 'no verified functional endpoint'); }
+
+            }
+            if ($layout_ok && !$blocks && !$engine_deferred) {
+                $check->('Read-only engine service plan', sub {
+                    $j = {operation => 'update', normalize_update => 1};
+                    local $approved_services = $s;
+                    service_plan(\%verified);
+                    return 1;
+                });
+                $j = undef;
+            } else {
+                $report->('DEFERRED', 'Engine service plan', 'requires all blocking checks and endpoint contracts to pass');
+            }
+        }
+    }
+    $report->('DEFERRED', 'Actual stop/start, candidate integrity, migration and rollback', 'require a real staged transaction; not executed by this check');
+    print "RESULT blocks=$blocks deferred=$deferred; activation NOT authorized\n";
+    return $blocks ? 2 : 0;
+}
+
 sub usage {
     print <<'HELP';
-DXSpider Manager 1.6 — interactive install, update and restore
+DXSpider Manager 2.0-rc16 — interactive install, update, backup and restore
   perl dxspider-manager.pl            Production menu; root and terminal required
   perl dxspider-manager.pl --preview  Preparation only (no service actions)
   perl dxspider-manager.pl --live     Explicit production mode (compatibility)
   --startup-timeout N  Readiness timeout in seconds (default 120; 5..3600)
   --mode interactive [--scan-root ABSOLUTE_DIR] [--installation PATH]
+  --mode compatibility-check --installation /spider (read-only comprehensive preflight)
   --mode host-plan --installation /spider --branch mojo|test [--backup] [--reserve-gib N]
   --mode integration-check --installation /spider --branch mojo|test [--check-remote] [--probe-config FILE]
       [--manual-launch-dir ABSOLUTE_DIR] [--spider-port N] [--web-port N] [--admin-port N]
@@ -7409,7 +9030,7 @@ DXSpider Manager 1.6 — interactive install, update and restore
   --mode fixture-seed|fixture-prepare|fixture-update|fixture-recover|fixture-inspect|fixture-archive|fixture-stop --base ABSOLUTE_FIXTURE
   --mode update|recover : disabled; use the interactive menu and confirm
   --mode rehearse : disabled; no hot copy of real installation
-Only successful SQLite verification scratch is removed automatically. Fixture paths must be newly created, private and outside /spider and /tmp.
+Successful update/restore commits remove the temporary previous tree; verified ZIP backups remain in the installation account HOME. Use B for an on-demand backup and R to restore a trusted ZIP. Unresolved transactions and pre-RC5 trees are retained. Fixture paths must be newly created, private and outside /spider and /tmp.
 HELP
 }
 # MAIN DISPATCH (test boundary)
@@ -7496,6 +9117,9 @@ if ($mode eq 'git-prepare-check') {
 if ($mode eq 'rehearse') {
     fail('hot copy disabled; use isolated selftest; no real writers may be stopped')
 }
+if ($mode eq 'compatibility-check') {
+    exit compatibility_check();
+}
 fail('unknown mode')
     unless $mode =~  /\A(?:host-plan|integration-check|prepare|inspect|archive|update|recover)\z/;
 fail('production activation/recovery disabled; explicit approval and host validation required')
@@ -7516,7 +9140,7 @@ if ($mode eq 'host-plan') {
         tools_check();
         no_mounts($root);
         capacity(1);
-        my $d = local_changes($root);
+        my $d = installed_git_changes($root);
         print 'LOCAL CHANGES outside persistence: ',
             length($d)?($d eq 'NO_GIT'?'NO_GIT':scalar(split /\0/, $d)):'none', "\n";
         1
