@@ -3,7 +3,7 @@
 # 
 # DXSpider Manager - installation, update and restore
 #
-# Installs DXSpider, updates existing installations from Git (mojo or test),
+# Installs DXSpider, updates existing installations from Git (mojo, test or another supported branch),
 # and restores previous installations or supported backups. Preserves local
 # configuration and data during updates, verifies candidates and manages
 # service shutdown, startup and transactional rollback.
@@ -24,9 +24,10 @@
 # State and logs: /var/lib/dxs-manager/ (existing protected /var/log/dxs-manager/ retained).
 # Optional: --startup-timeout=N (seconds per readiness phase; default 120).
 #
-# DXSpider (C) Dirk Koopman G1TLH.
-# Kin EA3CV - version 2.0-rc16 - 2026-11-29.
+# DXSpider copyright: Dirk Koopman G1TLH.
+# DXSpider Manager: Kin EA3CV - version 2.0-rc19 - 2026-12-01.
 #
+
 
 use 5.016001;
 use strict;
@@ -47,7 +48,7 @@ use POSIX qw(WNOHANG setsid);
 use Time::HiRes qw(sleep clock_gettime CLOCK_MONOTONIC alarm);
 use Errno qw(ENOENT);
 
-use constant VERSION => '2.0-rc16';
+use constant VERSION => '2.0-rc19';
 
 my $live_requested = 0;
 my $preview_requested = 0;
@@ -361,6 +362,93 @@ sub private_sysop_group {
     return 1;
 }
 
+# SSSD may resolve identities which getent enumeration does not list. Never
+# treat an incomplete directory-service enumeration as proof of group privacy.
+# For a direct account HOME below protected root ancestors, an explicitly
+# approved removal of group-write avoids relying on that proof. No automatic
+# chmod, no ACL changes, and no changes in preview or noninteractive checks.
+sub account_home_matches {
+    my ($uid, $home) = @_;
+    my @pw = getpwuid($uid);
+    return 0 unless @pw && $pw[2] == $uid && $pw[7] eq $home;
+    my @byname = getpwnam($pw[0]);
+    return @byname && $byname[2] == $uid && $byname[7] eq $home;
+}
+
+sub home_group_write_candidate {
+    my ($installation, $uid, $error) = @_;
+    return undef unless defined($uid) && $uid > 0 && defined($error);
+    my $home = dirname($installation);
+    return undef unless $error =~ /\AERROR: unsafe transaction ancestor \Q$home\E \(unsupported or ambiguous NSS (?:passwd|group|initgroups) rule: [^\n]*\bsss\b[^\n]*\)\n?\z/;
+    return undef unless account_home_matches($uid, $home);
+    return undef unless (realpath($home)//'') eq $home;
+    protected_ancestors(dirname($home));
+    my @s = lstat($home);
+    return undef unless @s && S_ISDIR($s[2]) && $s[4] == $uid && ($s[2]&0020)
+        && !($s[2]&0002);
+    return undef unless $s[0] == (stat(dirname($home)))[0];
+    no_mounts($home);
+    # Refuse ACLs, rather than silently changing their effective mask.
+    my ($ok, $listing) = capture_status('ls', '-ldn', '--color=never', '--', $home);
+    return undef unless $ok && $listing =~ /\Ad[rwxstST-]{9}(?: |\. )/;
+    return {path=>$home, dev=>$s[0], ino=>$s[1], uid=>$s[4], gid=>$s[5], mode=>$s[2]&07777};
+}
+
+sub remove_home_group_write {
+    my ($candidate) = @_;
+    fail('HOME permission change requires root') unless $> == 0;
+    my $home = $candidate->{path};
+    fail('account HOME identity changed') unless account_home_matches($candidate->{uid}, $home)
+        && (realpath($home)//'') eq $home;
+    protected_ancestors(dirname($home));
+    no_mounts($home);
+    sysopen my $fh, $home, O_RDONLY|O_NOFOLLOW|O_DIRECTORY
+        or fail("open account HOME: $!");
+    my @st = stat($fh);
+    my @path = lstat($home);
+    fail('HOME identity or permissions changed') unless @st && @path && S_ISDIR($st[2])
+        && $st[0] == $candidate->{dev} && $st[1] == $candidate->{ino}
+        && $path[0] == $st[0] && $path[1] == $st[1]
+        && $st[4] == $candidate->{uid} && $st[5] == $candidate->{gid}
+        && ($st[2]&07777) == $candidate->{mode};
+    my ($ok, $listing) = capture_status('ls', '-ldn', '--color=never', '--', $home);
+    fail('HOME ACL or access method changed') unless $ok && $listing =~ /\Ad[rwxstST-]{9}(?: |\. )/;
+    my $mode = $candidate->{mode} & ~0020;
+    chmod($mode, $fh) == 1 or fail("remove HOME group-write: $!");
+    @st = stat($fh); @path = lstat($home);
+    fail('HOME permission verification failed') unless @st && @path
+        && $st[0] == $path[0] && $st[1] == $path[1]
+        && $st[4] == $candidate->{uid} && $st[5] == $candidate->{gid}
+        && ($st[2]&07777) == $mode;
+    $fh->sync or fail("sync HOME permissions: $!");
+    close $fh or fail("close HOME: $!");
+    return 1;
+}
+
+sub ui_check_home_layout {
+    my ($installation, $uid) = @_;
+    my $ok = eval {transaction_layout($installation, $uid); 1};
+    return 1 if $ok;
+    my $error = $@;
+    my $c = home_group_write_candidate($installation, $uid, $error);
+    die $error unless $c;
+    print "\n  NSS includes SSSD; exclusive group membership cannot be proved.\n";
+    printf "  HOME: %s\n  Current permissions: %04o\n  Required permissions: %04o\n",
+        ui_safe($c->{path}), $c->{mode}, $c->{mode}&~0020;
+    print "  Only group-write will be removed; ownership and NSS settings are unchanged.\n";
+    print "  This permission change is permanent, even if the operation is cancelled later.\n";
+    if (!LIVE_ENABLED) {
+        print "  Preview: no permission changes made. Run LIVE to authorize the change.\n";
+        die $error;
+    }
+    return 0 unless ui_yes('Remove group-write from the account HOME and continue?', 0);
+    remove_home_group_write($c);
+    ui_result(sprintf('[ OK ] Account HOME group-write removed: %s (%04o -> %04o)',
+        ui_safe($c->{path}), $c->{mode}, $c->{mode}&~0020));
+    transaction_layout($installation, $uid);
+    return 1;
+}
+
 sub transaction_layout {
     my ($r, $uid) = @_;
     path_check($r);
@@ -658,7 +746,16 @@ sub ui_confirm_identity {
     my ($uid, $gid) = @{$info->{target}};
     print "\n  Proposed ownership: ", ui_safe(scalar(getpwuid($uid))//$uid), ':',
         ui_safe(scalar(getgrgid($gid))//$gid), "\n";
-    return ui_yes('Is this information correct?', 1);
+    my $confirmed = ui_yes('Is this information correct?', 1);
+    return $confirmed unless $confirmed;
+    my @different = grep {defined($_) && $_->[1] != $gid} @{$info->{columns}}[2,3];
+    if (@different) {
+        print "\n  WARNING: The installation group differs from the runtime group.\n";
+        print "  The candidate will be normalized to the runtime group shown above.\n";
+        print "  The original tree and backups will not be modified by normalization.\n";
+        return ui_yes('Authorize installation group normalization?', 0);
+    }
+    return 1;
 }
 
 sub validate_root {
@@ -791,12 +888,30 @@ sub configure_tmp {
     $ENV{TMPDIR} = $ENV{TEMP} = $ENV{TMP} = "$work/tmp-root";
 }
 
+# Branch names are data, never shell arguments or filesystem paths.
+# Limit the accepted alphabet and length for portable logs and backup metadata.
+# Reserve the two existing revision-status sentinels (unknown, detached).
+sub valid_branch {
+    my ($b) = @_;
+    return 0 unless defined($b) && !ref($b) && length($b) <= 200
+        && $b =~ m{\A[A-Za-z0-9_][A-Za-z0-9._+/-]*\z};
+    return 0 if $b =~ m{(?:\.\.|//|/\.|/\z|\.\z)}
+        || $b =~ m{(?:\.lock)(?:/|\z)}
+        || $b =~ /\A(?:HEAD|unknown|detached)\z/;
+    return 1;
+}
+
+sub standard_branch {
+    my ($b) = @_;
+    return valid_branch($b) && ($b eq 'mojo' || $b eq 'test');
+}
+
 sub load_journal {
     fail('missing journal') unless -f "$work/journal.json" && !-l "$work/journal.json";
     $j = $json->decode(read_file("$work/journal.json"));
     fail('journal mismatch') unless $j->{version} == 1 && $j->{root} eq $root
         && $j->{fixture} == ($fixture?1:0) && ($j->{systemd_fixture}//0) == ($systemd_fixture?1:0)
-        && $j->{branch} =~  /\A(?:mojo|test)\z/;
+        && valid_branch($j->{branch});
     fail('journal layout/account mismatch') if ($j->{home_layout}//0) != ($home_fs?1:0) || ($home_fs
         && (($j->{owner}//0) != $owner || ($j->{group}//0) != $group));
 }
@@ -1131,6 +1246,22 @@ sub fsck_report {
     return($status, $out);
 }
 
+# Git versions without --no-object-names still support the ordinary
+# rev-list --objects format. Only its leading object ID is significant.
+sub git_reachable_objects {
+    my ($r) = @_;
+    my @cmd = git($r, 'rev-list', '--objects', '--all', '--reflog', '--indexed-objects');
+    my ($ok, $raw) = capture_status(@cmd);
+    fail('Git reachable-object enumeration failed (rev-list --objects --all --reflog --indexed-objects)') unless $ok;
+    my %ids;
+    for my $line (split /\n/, $raw) {
+        fail('unexpected Git reachable-object output') unless $line =~ /\A([0-9a-f]{40})(?: |\z)/;
+        $ids{$1} = 1;
+    }
+    fail('Git reachable-object enumeration is empty') unless keys %ids;
+    return \%ids;
+}
+
 sub repair_legacy_tags {
     my ($r, $url) = @_;
     my ($status, $out) = fsck_report($r);
@@ -1149,8 +1280,7 @@ sub repair_legacy_tags {
         $bad{$id} = 1;
     }
     fail('Git fsck failure without recognized diagnostics') unless keys %bad;
-    my %reachable = map {$_ => 1} split /\n/, capture(git($r, 'rev-list', '--objects', '--all',
-        '--reflog', '--indexed-objects', '--no-object-names'));
+    my %reachable = %{git_reachable_objects($r)};
     for my $id (sort keys %bad) {
         fail('malformed tag is reachable; cannot repair') if $reachable{$id};
         fail('malformed object is not a tag') unless git_value($r, 'cat-file', '-t', $id) eq 'tag'
@@ -1173,9 +1303,7 @@ sub repair_legacy_tags {
     fail('Git fsck still fails after isolated cleanup') if $after;
     # Recheck that every previously reachable object still exists in the same
     # reachable set, in addition to the strict integrity and checkout checks.
-    my %now = map {$_ => 1} split /\n/, capture(git($r, 'rev-list', '--objects', '--all',
-        '--reflog',
-        '--indexed-objects', '--no-object-names'));
+    my %now = %{git_reachable_objects($r)};
     fail('reachable Git objects changed during cleanup') unless keys(%now) == keys(%reachable)
         && !grep {!$now{$_}} keys %reachable;
     for my $id(keys %bad) {
@@ -1293,7 +1421,7 @@ sub clean_git {
     fail('unsafe git directory') unless -d "$r/.git" && !-l "$r/.git";
     fail('wrong checkout root') unless git_value($r, 'rev-parse', '--show-toplevel') eq $r;
     fail('wrong HEAD/branch') unless git_value($r, 'rev-parse', 'HEAD') eq $head && git_value($r,
-        'symbolic-ref', '--short', 'HEAD') eq $br;
+        'symbolic-ref', 'HEAD') eq "refs/heads/$br";
     fail('wrong remote provenance') unless git_value($r, 'config', '--get',
         'remote.origin.url') eq $url
         && git_value($r, 'rev-parse', "refs/remotes/origin/$br") eq $head;
@@ -1364,9 +1492,14 @@ sub remote_head {
         return owner_file_call(sub {remote_head(@args)});
     }
     my ($url, $br) = @_;
-    my ($ok, $s) = capture_status('timeout', '90', as_owner('git', 'ls-remote', '--exit-code', $url,
-        "refs/heads/$br"));
-    return $ok && $s =~  /\A([0-9a-f]{40,64})\trefs\/heads\/\Q$br\E\n?\z/ ? $1 : undef;
+    fail('invalid branch') unless valid_branch($br);
+    my ($ok, $s) = capture_status('timeout', '90', as_owner('git', 'ls-remote', '--heads',
+        '--exit-code', '--', $url, "refs/heads/$br"));
+    return undef unless $ok;
+    # ls-remote patterns can also match suffixes of other refs. Accept only
+    # the exact branch (not a tag, wildcard, or similarly named branch).
+    my @heads = $s =~ /^([0-9a-f]{40,64})\trefs\/heads\/\Q$br\E$/mg;
+    return @heads == 1 ? $heads[0] : undef;
 }
 
 sub source_urls {
@@ -1385,9 +1518,9 @@ sub revision_status {
     my ($ok, $top) = capture_status(git($r, 'rev-parse', '--show-toplevel'));
     chomp $top;
     return 'NO_LOCAL_GIT' unless $ok && $top eq $r;
-    my ($bok, $br) = capture_status(git($r, 'symbolic-ref', '--quiet', '--short', 'HEAD'));
+    my ($bok, $br) = capture_status(git($r, 'symbolic-ref', '--quiet', 'HEAD'));
     chomp $br;
-    return 'BRANCH_CHANGE' unless $bok && $br eq $branch;
+    return 'BRANCH_CHANGE' unless $bok && $br eq "refs/heads/$branch";
     return 'REVISION_DIFFERS' unless git_value($r, 'rev-parse', 'HEAD') eq $primary;
     if (needs_version_tags($r)) {
         my $ok = eval{
@@ -1426,6 +1559,10 @@ sub stage_git {
         ++$k;
         ui_event("Checking source $url");
         my $head = remote_head($url, $branch);
+        # A custom branch must be verified at the authoritative source.
+        # A mirror may still serve it if the observed primary HEAD matches.
+        fail('custom branch not confirmed at primary source')
+            if $k == 1 && !$head && !standard_branch($branch);
         next unless $head;
         $primary_head = $head if $k == 1;
         if ($k>1 && defined($primary_head) && $head ne $primary_head) {
@@ -1602,13 +1739,17 @@ sub zip_require {
 
 sub backup_zip_name {
     my ($v) = @_;
-    my $b = ($v->{branch}//'') =~ /\A(?:mojo|test)\z/ ? $v->{branch} : 'unknown';
+    my $b = valid_branch($v->{branch}) ? $v->{branch} : 'unknown';
+    # Never place a slash or an excessively long ref in a ZIP filename.
+    # The exact branch is always retained in the ZIP revision manifest.
+    $b = 'custom-'.substr(sha256_hex($b),0,16)
+        unless $b =~ /\A[A-Za-z0-9_][A-Za-z0-9._+-]{0,79}\z/;
     my ($d) = ($v->{describe}//'') =~ /\A(\d+(?:\.\d+)*-\d+)-g[0-9a-f]+\z/;
     return 'spider-'.$b.'-'.($d//'unknown').'-'.POSIX::strftime('%Y%m%d-%H%M%S',gmtime(time))
         .'-'.substr(random_token(),0,12).'.zip';
 }
 sub manager_zip_name {
-    return defined($_[0]) && $_[0] =~ /\Aspider-(?:mojo|test|unknown)-(?:\d+(?:\.\d+)*-\d+|unknown)-\d{8}-\d{6}-[0-9a-f]{12}\.zip\z/;
+    return defined($_[0]) && $_[0] =~ /\Aspider-[A-Za-z0-9_][A-Za-z0-9._+-]{0,79}-(?:\d+(?:\.\d+)*-\d+|unknown)-\d{8}-\d{6}-[0-9a-f]{12}\.zip\z/;
 }
 sub zip_tar_command {
     my ($r, $portable) = @_;
@@ -1676,7 +1817,7 @@ sub zip_manifest_valid {
     }
     my $v=$m->{revision};
     fail('invalid ZIP revision metadata') unless ref($v) eq 'HASH'
-        && ($v->{branch}//'') =~ /\A(?:mojo|test|unknown|detached)\z/
+        && (valid_branch($v->{branch}) || (!ref($v->{branch}) && ($v->{branch}//'') =~ /\A(?:unknown|detached)\z/))
         && ($v->{head}//'') =~ /\A(?:[0-9a-f]{40,64}|unknown)\z/
         && ($v->{describe}//'') =~ /\A(?:\d+(?:\.\d+)*-\d+-g[0-9a-f]+|unavailable)\z/;
     fail('invalid ZIP exclusions') unless ref($m->{excluded_contents}) eq 'ARRAY'
@@ -1685,7 +1826,7 @@ sub zip_manifest_valid {
 }
 sub zip_revision {
     my ($r)=@_; my $v=ui_revision($r);
-    return {branch=>($v->{branch}//'') =~ /\A(?:mojo|test|detached)\z/ ? $v->{branch}:'unknown',
+    return {branch=>(valid_branch($v->{branch}) || ($v->{branch}//'') eq 'detached') ? $v->{branch}:'unknown',
         head=>($v->{head}//'') =~ /\A[0-9a-f]{40,64}\z/ ? $v->{head}:'unknown',
         describe=>($v->{describe}//'') =~ /\A\d+(?:\.\d+)*-\d+-g[0-9a-f]+\z/ ? $v->{describe}:'unavailable'};
 }
@@ -4737,8 +4878,8 @@ sub activate {
         my $delta = local_changes($candidate);
         fail('new source code changed') if length $delta;
         fail('candidate Git revision changed') unless git_value($candidate, 'rev-parse',
-        'HEAD') eq $j->{head} && git_value($candidate, 'symbolic-ref', '--short',
-        'HEAD') eq $j->{branch} && git_value($candidate, 'config', '--get',
+        'HEAD') eq $j->{head} && git_value($candidate, 'symbolic-ref',
+        'HEAD') eq "refs/heads/$j->{branch}" && git_value($candidate, 'config', '--get',
         'remote.origin.url') eq $j->{remote};
         run(git($candidate, 'fsck', '--full', '--no-dangling'));
         fail('candidate Git version metadata changed')
@@ -4822,8 +4963,8 @@ sub activate {
     verify_started('desired', \%started);
     ui_event('[ OK ] Functional readiness verified');
     fail('active Git revision changed during service startup') unless git_value($root, 'rev-parse',
-        'HEAD') eq $j->{head} && git_value($root, 'symbolic-ref', '--short',
-        'HEAD') eq $j->{branch};
+        'HEAD') eq $j->{head} && git_value($root, 'symbolic-ref',
+        'HEAD') eq "refs/heads/$j->{branch}";
     fail('active Git version metadata changed')
         unless $json->encode(version_identity($root)) eq $json->encode($j->{git_version_metadata});
     checkpoint('VERIFIED');
@@ -6489,9 +6630,10 @@ sub ui_revision {
     my ($r) = @_;
     my %v = (branch => 'unknown', head => 'unknown', describe => 'unavailable');
     return \%v unless -d "$r/.git" && !-l "$r/.git";
-    my ($ok, $s) = capture_status(git($r, 'symbolic-ref', '--short', '-q', 'HEAD'));
+    my ($ok, $s) = capture_status(git($r, 'symbolic-ref', '-q', 'HEAD'));
     chomp $s;
-    $v{branch} = $ok?$s:'detached';
+    if (!$ok) { $v{branch} = 'detached'; }
+    elsif ($s =~ m{\Arefs/heads/(.+)\z}) { $v{branch} = $1; }
     ($ok, $s) = capture_status(git($r, 'rev-parse', 'HEAD'));
     chomp $s;
     $v{head} = $s if $ok;
@@ -6950,7 +7092,7 @@ sub restore_candidate_check {
     fail('restore candidate manifest changed') unless manifest($path, '.') eq
         ($j->{restore_candidate_sha}//$j->{restore_sha});
     fail('restore revision changed') unless git_value($path, 'rev-parse', 'HEAD') eq $j->{head}
-        && git_value($path, 'symbolic-ref', '--short', 'HEAD') eq $j->{branch};
+        && git_value($path, 'symbolic-ref', 'HEAD') eq "refs/heads/$j->{branch}";
     fail('restore version metadata changed')
         unless $json->encode(version_identity($path)) eq $json->encode($j->{git_version_metadata});
 }
@@ -6999,7 +7141,7 @@ sub restore_prepare {
     fail('restore source changed during archival') unless verify_restore_point($point) eq $sha;
     configure_tmp();
     my $target = ui_revision($point->{path});
-    fail('restore branch not supported') unless $target->{branch} =~ /\A(?:mojo|test)\z/;
+    fail('restore branch not supported') unless valid_branch($target->{branch});
     fail('restore HEAD unavailable') unless $target->{head} =~ /\A[0-9a-f]{40,64}\z/;
     $branch = $target->{branch};
     $backup = 0; # current tree is temporary rollback protection
@@ -7038,7 +7180,7 @@ sub restore_prepare_zip {
     my $size=$checked->{size}; my ($mb,$mn)=capacity_margin($size->{bytes},$size->{inodes});
     capacity_check($size->{bytes}+$mb,$size->{inodes}+$mn,1);
     my $v=$checked->{manifest}{revision};
-    fail('ZIP backup has no restorable Git revision') unless $v->{branch}=~/\A(?:mojo|test)\z/ && $v->{head}=~/\A[0-9a-f]{40,64}\z/;
+    fail('ZIP backup has no restorable Git revision') unless valid_branch($v->{branch}) && $v->{head}=~/\A[0-9a-f]{40,64}\z/;
     rollover_workspace(); configure_tmp();
     $branch=$v->{branch}; $backup=0;
     $j={version=>1,operation=>'restore',root=>$root,fixture=>$fixture?1:0,systemd_fixture=>$systemd_fixture?1:0,
@@ -7059,7 +7201,7 @@ sub backup_transaction {
     fail('backup requires live confirmation') unless LIVE_ENABLED;
     acquire(1); rollover_workspace(); configure_tmp();
     tools_check();zip_require(); no_mounts($root); normalization_preflight($root,1);
-    my $v=zip_revision($root); $branch=$v->{branch}=~/\A(?:mojo|test)\z/?$v->{branch}:'mojo';
+    my $v=zip_revision($root); $branch=valid_branch($v->{branch})?$v->{branch}:'mojo';
     my $base=sysop_backup_base(); my $name=backup_zip_name($v);
     $j={version=>1,operation=>'backup',root=>$root,fixture=>$fixture?1:0,systemd_fixture=>$systemd_fixture?1:0,
         branch=>$branch,head=>$v->{head},old_id=>ident($root),new_id=>ident($root),backup=>0,reserve=>$reserve,
@@ -7403,12 +7545,16 @@ sub update_dependencies {
 # Advisory remote comparison, never changes installed Git or the transaction.
 # Use the same annotated-tag policy as staging; do not infer builds from hashes.
 sub ui_remote_versions {
-    my ($installed) = @_;
-    return owner_file_call(sub {ui_remote_versions($installed)},1) if !$fs_child && $owner;
+    my ($installed, @branches) = @_;
+    @branches = qw(mojo test) unless @branches;
+    fail('invalid preview branch') if grep {!valid_branch($_)} @branches;
+    my %seen;
+    @branches = grep {!$seen{$_}++} @branches;
+    return owner_file_call(sub {ui_remote_versions($installed, @branches)},1) if !$fs_child && $owner;
     my ($url) = source_urls();
-    my %rows = map {$_ => {branch=>$_, head=>'unknown', describe=>'unavailable', status=>'UNAVAILABLE'}} qw(mojo test);
+    my %rows = map {$_ => {branch=>$_, head=>'unknown', describe=>'unavailable', status=>'UNAVAILABLE'}} @branches;
     my @refs;
-    for my $br (qw(mojo test)) {
+    for my $br (@branches) {
         my $head = remote_head($url,$br);
         next unless $head;
         $rows{$br}{head}=$head;
@@ -7436,7 +7582,7 @@ sub ui_remote_versions {
         run('timeout','60',as_owner('git','init','--quiet',$repo));
         run(git($repo,'remote','add','origin',$url));
         run('timeout','600',as_owner('git','-c','core.hooksPath=/dev/null','-C',$repo,'fetch','--no-tags','--',$url,@refs));
-        for my $br (qw(mojo test)) {
+        for my $br (@branches) {
             my $row=$rows{$br};
             next if $row->{head} eq 'unknown';
             my $valid=eval {
@@ -7500,6 +7646,35 @@ sub ui_version_matrix {
     print "\n";
 }
 
+sub ui_select_update_branch {
+    my ($v) = @_;
+    my $default = valid_branch($v->{branch}) ? $v->{branch} : 'mojo';
+    while (1) {
+        my $b = ui_ask('Target branch (mojo, test or other existing branch)', $default);
+        return undef unless defined $b;
+        unless (valid_branch($b)) {
+            print "Invalid branch name. Use letters, digits, _, -, ., + or / in a valid Git branch name.\n";
+            next;
+        }
+        return $b if standard_branch($b);
+        my ($ok,$rows) = ui_step("Checking remote branch $b", sub {
+            my $r = ui_remote_versions($v, $b);
+            fail('branch not found or primary remote unavailable')
+                unless ($r->{$b}{head}//'') =~ /\A[0-9a-f]{40,64}\z/;
+            return $r;
+        });
+        unless ($ok) {
+            print "  Branch '$b' could not be verified at the primary remote. Try again.\n";
+            next;
+        }
+        ui_version_matrix(['Installed', 'Remote '.$b], [$v,$rows->{$b}]);
+        print "  Selected branch: $b\n";
+        print "  Some remote version metadata is unavailable (see technical log).\n"
+            if ($rows->{$b}{describe}//'unavailable') eq 'unavailable';
+        return $b;
+    }
+}
+
 sub ui_update_plan {
     my ($v) = @_;
     my (undef, $existing) = ui_journal();
@@ -7518,13 +7693,9 @@ sub ui_update_plan {
     print "  Remote source: ",ui_safe((source_urls())[0]),"\n  Remote values are advisory; the downloaded candidate is verified separately.\n";
     print "  Some remote version metadata is unavailable (see technical log).\n"
         if grep {($_->{describe}//'unavailable') eq 'unavailable'} values %$remote_versions;
-    while (1) {
-        my $b = ui_ask('Target branch (mojo or test)', $v->{branch} =~ /\A(?:mojo|test)\z/ ? $v->{branch} : 'mojo');
-        return 0 unless defined $b;
-        $b = 'mojo' if $b eq '1'; $b = 'test' if $b eq '2';
-        if ($b =~ /\A(?:mojo|test)\z/) { $branch = $b; last; }
-        print "Choose mojo or test.\n";
-    }
+    my $selected = ui_select_update_branch($v);
+    return 0 unless defined $selected;
+    $branch = $selected;
     $normalize_update = 1;
     return 1 unless update_dependencies();
     my ($ok, $audit) = ui_step('Checking access and tools', sub {
@@ -8061,11 +8232,79 @@ sub install_service_text {
     return "[Unit]\nDescription=DXSpider DXCluster service\nAfter=network.target\n\n[Service]\nType=simple\nUser=$u\nGroup=$g\nWorkingDirectory=$physical/perl\nExecStart=$perl -w $physical/perl/cluster.pl\nKillMode=control-group\nStandardOutput=null\nRestart=always\n\n[Install]\nWantedBy=multi-user.target\n";
 }
 
+# Use the same verified POSIX credential drop as the filesystem worker.
+# No setpriv executable or version-specific --reset-env option is required.
+# This prefix is used only for the clean-install traversal and DB setup.
 sub install_account_prefix {
     my ($uid, $gid) = @_;
-    fail('invalid non-root installation credentials') unless $uid>0 && $gid>0;
-    my $tool = find_tool('setpriv') or fail('setpriv required for isolated account execution');
-    return ($tool, "--reuid=$uid", "--regid=$gid", '--init-groups', '--reset-env', '--');
+    fail('invalid non-root installation credentials') unless $> == 0
+        && defined($uid) && defined($gid) && $uid =~ /\A[0-9]+\z/ && $gid =~ /\A[0-9]+\z/
+        && $uid>0 && $gid>0;
+    my @pw = getpwuid($uid);
+    fail('unknown installation account') unless @pw && $pw[2] == $uid;
+    my $groups = capture('id', '-G', '--', $pw[0]);
+    fail('invalid account group list') unless $groups =~ /\A\d+(?:[ \t]+\d+)*\s*\z/;
+    my @gids = grep {length} split /\s+/, $groups;
+    fail('account is not a member of the installation group') unless grep {$_ == $gid} @gids;
+    my $drop = <<'DROP';
+use strict;
+use warnings;
+use POSIX ();
+my ($uid, $gid, $name, $home, $shell, $groups) = splice(@ARGV,0,6);
+die "invalid isolated account arguments\n" unless $> == 0 && $uid>0 && $gid>0 && @ARGV;
+my @gids = split /,/, $groups;
+$) = join(' ', $gid, @gids);
+$( = $gid;
+POSIX::setgid($gid) == 0 or die "isolated account setgid failed\n";
+POSIX::setuid($uid) == 0 or die "isolated account setuid failed\n";
+open my $fh, '<', '/proc/self/status' or die "cannot verify isolated account credentials\n";
+my $status = do { local $/; <$fh> }; close $fh;
+die "isolated account credentials not permanently dropped\n" unless
+    $status =~ /^Uid:\s+$uid\s+$uid\s+$uid\s+$uid\s*$/m
+    && $status =~ /^Gid:\s+$gid\s+$gid\s+$gid\s+$gid\s*$/m
+    && $status =~ /^CapEff:\s+0+\s*$/m && $status =~ /^CapPrm:\s+0+\s*$/m
+    && $< == $uid && $> == $uid && 0+$( == $gid && 0+$) == $gid;
+my ($actual) = $status =~ /^Groups:[ \t]*(.*)$/m;
+my %expected = map {$_ => 1} @gids;
+my %actual = map {$_ => 1} grep {length} split /\s+/, ($actual//'');
+die "isolated account supplementary group mismatch\n" unless defined($actual)
+    && keys(%expected) == keys(%actual) && !grep {!$actual{$_}} keys %expected;
+%ENV = (PATH=>'/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL=>'C', HOME=>$home,
+    USER=>$name, LOGNAME=>$name, SHELL=>$shell);
+exec {$ARGV[0]} @ARGV or die "isolated account exec failed: $!\n";
+DROP
+    return ($^X, '-e', $drop, '--', $uid, $gid, $pw[0], $pw[7], $pw[8], join(',', @gids));
+}
+
+# Password entry is owned by the native PAM-aware passwd utility. Connect
+# directly to the controlling terminal; the technical log is never its IO.
+sub install_password_terminal {
+    open my $tty, '+<', '/dev/tty' or fail('new SYSOP account requires an interactive terminal for password setup');
+    fail('new SYSOP account requires an interactive terminal for password setup') unless -t $tty;
+    return $tty;
+}
+
+sub install_set_account_password {
+    my ($user) = @_;
+    install_account_name($user);
+    my $tool = find_tool('passwd') or fail('passwd required for new SYSOP account');
+    my $tty = install_password_terminal();
+    ui_say("\nSet the password for the new SYSOP account ($user):\n");
+    STDOUT->flush; STDERR->flush;
+    my $pid = fork();
+    fail('cannot start password setup') unless defined $pid;
+    if (!$pid) {
+        open STDIN, '<&', $tty or POSIX::_exit(126);
+        open STDOUT, '>&', $tty or POSIX::_exit(126);
+        open STDERR, '>&', $tty or POSIX::_exit(126);
+        close $tty;
+        exec {$tool} $tool, '--', $user or POSIX::_exit(127);
+    }
+    close $tty;
+    waitpid($pid, 0) == $pid or fail('cannot wait for password setup');
+    fail('SYSOP password setup did not complete; account retained, installation stopped') if $? != 0;
+    ui_event('[ OK ] SYSOP password configured');
+    return 1;
 }
 
 # Install publication is separate from update/restore: never consume an existing
@@ -8291,6 +8530,44 @@ sub install_unit_file_identity {
     return "$s[0]:$s[1]";
 }
 
+# Use both TCP listener tables, including IPv6, then probe a wildcard IPv4
+# bind. A transient bind is closed immediately; no listening service is created.
+sub install_port_available {
+    my ($port, $occupied) = @_;
+    return 0 unless defined($port) && $port =~ /\A[0-9]+\z/ && $port >= 1
+        && $port <= 65535 && $port != 27754;
+    $occupied //= {map {$_->{port}=>1} tcp_listeners()};
+    return 0 if $occupied->{$port};
+    my $probe = IO::Socket::INET->new(LocalAddr=>'0.0.0.0', LocalPort=>0+$port,
+        Proto=>'tcp', ReuseAddr=>1);
+    return 0 unless $probe;
+    close $probe or fail('close temporary port probe');
+    return 1;
+}
+
+sub install_default_port {
+    my ($first) = @_;
+    my $occupied = {map {$_->{port}=>1} tcp_listeners()};
+    for my $p ($first..65535) {
+        return $p if install_port_available($p, $occupied);
+    }
+    fail("no free Telnet port at or above $first");
+}
+
+sub install_port_input {
+    while (1) {
+        my $default = install_default_port(7300);
+        my $v = ui_ask('IPv4 Telnet port', $default);
+        return undef unless defined $v;
+        if ($v !~ /\A[0-9]+\z/ || $v < 1 || $v > 65535 || $v == 27754) {
+            print "  Invalid or reserved port. Please try again.\n";
+            next;
+        }
+        return 0+$v if install_port_available($v);
+        print "  Port $v is already in use or unavailable. Please select another port.\n";
+    }
+}
+
 sub install_service_preflight {
     my ($cfg) = @_;
     fail('canonical /spider is already occupied') if exists_path('/spider');
@@ -8320,6 +8597,7 @@ sub install_service_preflight {
     }
     fail('standard service file already exists') if exists_path(install_unit_path());
     ensure_protected_parents(dirname(install_unit_path()), 0) if $cfg->{startup} eq 'systemd';
+    fail('Telnet port already in use or unavailable') unless install_port_available($cfg->{port});
     for my $l (tcp_listeners()) {
         fail('Telnet port already in use') if $l->{port} == $cfg->{port};
         fail('DXSpider internal port already in use') if $l->{port} == 27754;
@@ -8529,7 +8807,13 @@ sub install_execute {
     my @gr = getgrnam($cfg->{group});
     my $member = @pw && @gr && ($pw[3] == $gr[2] || grep {$_ eq $cfg->{user}} split /\s+/,
         $gr[3]//'');
-    install_account_commands($cfg, @pw?\@pw:undef, @gr?\@gr:undef, $member);
+    my $account_commands = install_account_commands($cfg, @pw?\@pw:undef, @gr?\@gr:undef, $member);
+    for my $cmd (@$account_commands) { fail("missing account tool $cmd->[0]") unless find_tool($cmd->[0]); }
+    fail('missing account tool id') unless find_tool('id');
+    if (!@pw) {
+        fail('passwd required for new SYSOP account') unless find_tool('passwd');
+        my $tty = install_password_terminal(); close $tty;
+    }
     my $anchor = install_path_anchor($cfg->{destination});
     my $scratch = "$anchor/.dxs-dependencies-".substr(random_token(), 0, 24);
     mkdir($scratch, 0700) or fail('cannot create dependency workspace');
@@ -8540,14 +8824,16 @@ sub install_execute {
     ui_event('Installing and verifying required dependencies');
     install_dependencies($actions, $scratch);
     ui_event('[ OK ] Runtime dependencies verified');
+    fail('custom branch not confirmed at primary source')
+        if !standard_branch($cfg->{branch}) && !remote_head((source_urls())[0], $cfg->{branch});
     install_service_preflight($cfg);
     ui_event('Preparing SYSOP account and group');
     my $account = install_create_accounts($cfg);
     ui_event('[ OK ] SYSOP account and group ready');
+    # Verify the actual account execution before downloading or publishing.
+    run(install_account_prefix($account->{uid}, $account->{gid}), '/usr/bin/true');
     if ($account->{new_account}) {
-        # useradd creates a locked login. Do not obtain or log a password
-        # inside the redirected technical output. The account can run systemd.
-        print "NEW_ACCOUNT login password not set; account retained on any failure\n";
+        install_set_account_password($cfg->{user});
     }
     fail('created account HOME differs from selected default') if $account->{new_account}
         && under($cfg->{destination}, $home) && $account->{home} ne $home;
@@ -8616,10 +8902,25 @@ sub ui_install {
     my $home = @pw?$pw[7]:"/home/$c{user}";
     $c{destination} = install_required_input('Installation directory', "$home/spider",
         sub {install_path_anchor($_[0]); return $_[0]}); return 0 unless defined $c{destination};
-    $c{branch} = install_required_input('Branch (mojo or test)', 'mojo', sub {fail('invalid branch')
-        unless $_[0] =~ /\A(?:mojo|test)\z/; return $_[0]}); return 0 unless defined $c{branch};
     $root = $c{destination};
     ui_open_log('install');
+    while (1) {
+        $c{branch} = install_required_input('Branch (mojo, test or other existing branch)', 'mojo',
+            sub {fail('invalid branch') unless valid_branch($_[0]); return $_[0]});
+        return 0 unless defined $c{branch};
+        last if standard_branch($c{branch});
+        unless (find_tool('git') && find_tool('timeout')) {
+            print "  Custom branch verification deferred until Git is available.\n";
+            last;
+        }
+        my ($ok) = ui_step("Checking remote branch $c{branch}", sub {
+            fail('branch not found or primary remote unavailable')
+                unless remote_head((source_urls())[0], $c{branch});
+            return 1;
+        });
+        last if $ok;
+        print "  Branch '$c{branch}' could not be verified at the primary remote. Try again.\n";
+    }
     my $os_text = optional_read('/etc/os-release');
     my ($os, $actions) = eval { install_distro($os_text) };
     if (!defined $actions) {
@@ -8640,9 +8941,7 @@ sub ui_install {
         $c{$item->[0]} = install_required_input($item->[1], undef, $item->[2], $item->[3]); return 0
             unless defined $c{$item->[0]};
     }
-    $c{port} = install_required_input('IPv4 Telnet port', '7300', sub {fail('invalid port')
-        unless $_[0] =~ /\A[0-9]+\z/ && $_[0] >= 1 && $_[0] <= 65535 && $_[0] != 27754;
-        return 0+$_[0]}); return 0 unless defined $c{port};
+    $c{port} = install_port_input(); return 0 unless defined $c{port};
     $c{startup} = install_required_input('Startup (systemd or manual)', 'systemd',
         sub {fail('invalid startup type') unless $_[0] =~ /\A(?:systemd|manual)\z/; return $_[0]});
         return 0 unless defined $c{startup};
@@ -8694,7 +8993,7 @@ sub ui_install {
         print '  Version/build: ', ui_safe($result->{prepared}{describe}), "\n";
         print '  DXSpider: ', ($c{startup} eq 'systemd'?'RUNNING (systemd)':'MANUAL START PENDING'),
             "\n";
-        print "  New account: login password not set. Use passwd ".ui_safe($c{user})." if interactive login is needed.\n" if $result->{account}{new_account};
+        print "  New SYSOP account: password configured.\n" if $result->{account}{new_account};
         print "  WARNING: ", ui_safe($_), "\n" for @{$result->{warnings}//[]};
         return 0;
     }
@@ -8833,9 +9132,12 @@ sub interactive {
                 my $now = identity_stat("$selected/perl/cluster.pl", 0);
                 fail('cluster.pl identity changed during selection') unless $now
                     && $json->encode($now) eq $json->encode($info->{columns}[2]);
+                return ui_finish(0) unless ui_check_home_layout($selected, $info->{target}[0]);
                 $root = validate_root($selected, 0, $info->{target});
                 $normalize_update = 1;
             } else {
+                my $identity = identity_stat("$selected/perl/cluster.pl", 0);
+                return ui_finish(0) if $identity && !ui_check_home_layout($selected, $identity->[0]);
                 $root = validate_root($selected, 1);
             }
             if ($action eq 'restore') {
@@ -9010,23 +9312,25 @@ sub compatibility_check {
 
 sub usage {
     print <<'HELP';
-DXSpider Manager 2.0-rc16 — interactive install, update, backup and restore
+DXSpider Manager 2.0-rc19 — interactive install, update, backup and restore
   perl dxspider-manager.pl            Production menu; root and terminal required
   perl dxspider-manager.pl --preview  Preparation only (no service actions)
   perl dxspider-manager.pl --live     Explicit production mode (compatibility)
   --startup-timeout N  Readiness timeout in seconds (default 120; 5..3600)
   --mode interactive [--scan-root ABSOLUTE_DIR] [--installation PATH]
+  Branch NAME: mojo, test or another supported branch at the primary remote.
+  Names use ASCII letters/digits, _, -, ., +, / (max 200; Git ref rules apply).
   --mode compatibility-check --installation /spider (read-only comprehensive preflight)
-  --mode host-plan --installation /spider --branch mojo|test [--backup] [--reserve-gib N]
-  --mode integration-check --installation /spider --branch mojo|test [--check-remote] [--probe-config FILE]
+  --mode host-plan --installation /spider --branch NAME [--backup] [--reserve-gib N]
+  --mode integration-check --installation /spider --branch NAME [--check-remote] [--probe-config FILE]
       [--manual-launch-dir ABSOLUTE_DIR] [--spider-port N] [--web-port N] [--admin-port N]
-  --mode prepare --installation /spider --branch mojo|test [--backup] [--accept-local-changes]
+  --mode prepare --installation /spider --branch NAME [--backup] [--accept-local-changes]
   --mode inspect --installation /spider
   --mode archive --installation /spider (retain a finished or unused transaction)
   --mode selftest|manual-selftest --base /root/dxs-updater-test-UNIQUE
   --mode systemd-selftest --base /root/dxs-updater-systemd-UNIQUE
   --mode systemd-fixture-cleanup --base /root/dxs-updater-systemd-UNIQUE/CASE
-  --mode git-prepare-check --base /root/dxs-updater-git-UNIQUE --installation /spider --branch mojo|test
+  --mode git-prepare-check --base /root/dxs-updater-git-UNIQUE --installation /spider --branch NAME
   --mode fixture-seed|fixture-prepare|fixture-update|fixture-recover|fixture-inspect|fixture-archive|fixture-stop --base ABSOLUTE_FIXTURE
   --mode update|recover : disabled; use the interactive menu and confirm
   --mode rehearse : disabled; no hot copy of real installation
@@ -9043,7 +9347,7 @@ fail('observation options only for integration-check or explicit update') if ($m
     && $mode ne 'update'
     && $mode ne 'fixture-update';
 fail('invalid observation port') if grep {$_<0||$_>65535} ($spider_port, $web_port, $admin_port);
-fail('invalid branch') unless $branch eq 'mojo' || $branch eq 'test';
+fail('invalid branch') unless valid_branch($branch);
 fail('invalid startup timeout (5..3600 seconds)')
     unless $startup_timeout >= 5 && $startup_timeout <= 3600;
 fail('invalid reserve') unless $reserve >= 0 && $reserve <= 1000;
