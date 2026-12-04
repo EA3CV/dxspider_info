@@ -25,7 +25,7 @@
 # Optional: --startup-timeout=N (seconds per readiness phase; default 120).
 #
 # DXSpider copyright: Dirk Koopman G1TLH.
-# DXSpider Manager: Kin EA3CV - version 2.0-rc20 - 2026-12-04.
+# DXSpider Manager: Kin EA3CV - version 2.0-rc21 - 2026-12-04.
 #
 
 
@@ -48,7 +48,7 @@ use POSIX qw(WNOHANG setsid);
 use Time::HiRes qw(sleep clock_gettime CLOCK_MONOTONIC alarm);
 use Errno qw(ENOENT);
 
-use constant VERSION => '2.0-rc20';
+use constant VERSION => '2.0-rc21';
 
 my $live_requested = 0;
 my $preview_requested = 0;
@@ -1053,18 +1053,30 @@ sub capacity_margin {
 }
 
 sub available_capacity {
-    my @d = split /\s+/, (split /\n/, capture('df', '-PB1', dirname($root)))[-1];
-    my @i = split /\s+/, (split /\n/, capture('df', '-Pi', dirname($root)))[-1];
-    fail('df result invalid') unless ($d[3]//'') =~ /^\d+$/ && ($i[3]//'') =~ /^\d+$/;
-    return(0+$d[3], 0+$i[3]);
+    my $path = dirname($root);
+    my @d = split /\s+/, (split /\n/, capture('df', '-PB1', $path))[-1];
+    my @i = split /\s+/, (split /\n/, capture('df', '-Pi', $path))[-1];
+    fail('df result invalid') unless ($d[3]//'') =~ /^\d+$/ && ($i[1]//'') =~ /^\d+$/ && ($i[3]//'') =~ /^\d+$/;
+    # Btrfs has no fixed inode pool. Only accept this sentinel when both
+    # df and stat independently report zero totals/free on Btrfs.
+    if ($i[1] == 0 && $i[3] == 0) {
+        my $fs = capture('stat', '-f', '-c', '%T %c %d', '--', $path);
+        return (0+$d[3], undef) if $fs =~ /\Abtrfs 0 0\s*\z/;
+    }
+    return (0+$d[3], 0+$i[3]);
+}
+
+sub capacity_fits {
+    my ($free, $free_n, $need, $in) = @_;
+    return $free >= $need && (!defined($free_n) || $free_n >= $in);
 }
 
 sub capacity_check {
     my ($need, $in, $strict) = @_;
     my ($free, $free_n) = available_capacity();
-    print "CAPACITY bytes=$free required=$need inodes=$free_n required=$in strict=", ($strict?1:0),
-        "\n";
-    fail('insufficient bytes or inodes') if $free<$need || $free_n<$in;
+    print "CAPACITY bytes=$free required=$need inodes=", ($free_n // 'dynamic-btrfs'),
+        " required=$in strict=", ($strict?1:0), "\n";
+    fail('insufficient bytes or inodes') unless capacity_fits($free,$free_n,$need,$in);
 }
 
 sub capacity {
@@ -1095,7 +1107,7 @@ sub capacity {
             my $upper_total=$gb+$p->{bytes}+max_of($p->{sqlite_bytes},$bb);
             my $upper_i=$gn+$p->{inodes}+max_of($p->{sqlite_inodes},$bn);
             my ($um,$un)=capacity_margin($upper_total,$upper_i);
-            if($free<$upper_total+$um || $free_n<$upper_i+$un) {
+            unless(capacity_fits($free,$free_n,$upper_total+$um,$upper_i+$un)) {
                 if($strict) {
                     my $z=zip_measure_source($root); $bb=zip_compressed_budget($z->{compressed});
                     $backup_measured=1;
@@ -2000,7 +2012,7 @@ sub zip_scan_payload {
         $seen{$path}= $type eq '5'?'dir':$type eq '2'?'symlink':'file';
         ++$inodes; $bytes+=4096+4096*int(($size+4095)/4096)+($pending?length($pending):0);
         fail('ZIP entry limit exceeded') if $inodes>1000000;
-        fail('insufficient extraction capacity') if $limits && ($bytes>$limits->{bytes} || $inodes>$limits->{inodes});
+        fail('insufficient extraction capacity') if $limits && !capacity_fits($limits->{bytes},$limits->{inodes},$bytes,$inodes);
         $emit->(($pending//'').$h); undef $pax; undef $pending;
         my $remaining=512*int(($size+511)/512);
         while($remaining) {my $n=$remaining>65536?65536:$remaining; $emit->($read->($n)); $remaining-=$n;}
@@ -2038,8 +2050,8 @@ sub zip_capacity_limits {
     # Use the minimum operational reserve rather than 5% of all free space for
     # the streaming upper limit. A second exact capacity check follows scan.
     my ($mb,$mn)=capacity_margin(0,0);
-    fail('insufficient extraction reserve') if $free<=$mb || $in<=$mn;
-    return {bytes=>$free-$mb,inodes=>$in-$mn};
+    fail('insufficient extraction reserve') unless capacity_fits($free,$in,$mb+1,$mn+1);
+    return {bytes=>$free-$mb,inodes=>defined($in)?$in-$mn:undef};
 }
 sub zip_extract_point {
     my ($point,$dest,$checked)=@_;
@@ -6872,7 +6884,7 @@ sub ui_capacity {
     my ($need, $in, $detail) = capacity($download, 0, 1);
     my ($free, $free_n) = available_capacity();
     return {%$detail, need => $need, in => $in, free => $free, free_n => $free_n,
-        fits => ($free >= $need && $free_n >= $in)?1:0};
+        fits => capacity_fits($free,$free_n,$need,$in)?1:0};
 }
 
 sub ui_capacity_table {
@@ -6883,6 +6895,7 @@ sub ui_capacity_table {
         $c->{free}-$c->{need}]) {
         printf "  %-30s %s\n", $pair->[0].':', ui_gib($pair->[1])
     }
+    print "  Inodes: dynamic allocation (Btrfs; no fixed inode pool)\n" unless defined($c->{free_n});
     if($c->{backup_deferred}) {
         print '  Uncompressed backup estimate: ',ui_gib($c->{backup_upper}),"\n";
         print "  Compressed size is not known yet. The preparation estimate uses a minimum ZIP allowance.\n  Exact capacity is checked after services stop; if insufficient, the original is restarted.\n";
@@ -9318,7 +9331,7 @@ sub compatibility_check {
 
 sub usage {
     print <<'HELP';
-DXSpider Manager 2.0-rc20 — interactive install, update, backup and restore
+DXSpider Manager 2.0-rc21 — interactive install, update, backup and restore
   perl dxspider-manager.pl            Production menu; root and terminal required
   perl dxspider-manager.pl --preview  Preparation only (no service actions)
   perl dxspider-manager.pl --live     Explicit production mode (compatibility)
