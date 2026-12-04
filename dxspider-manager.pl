@@ -25,7 +25,7 @@
 # Optional: --startup-timeout=N (seconds per readiness phase; default 120).
 #
 # DXSpider copyright: Dirk Koopman G1TLH.
-# DXSpider Manager: Kin EA3CV - version 2.0-rc19 - 2026-12-01.
+# DXSpider Manager: Kin EA3CV - version 2.0-rc20 - 2026-12-04.
 #
 
 
@@ -48,7 +48,7 @@ use POSIX qw(WNOHANG setsid);
 use Time::HiRes qw(sleep clock_gettime CLOCK_MONOTONIC alarm);
 use Errno qw(ENOENT);
 
-use constant VERSION => '2.0-rc19';
+use constant VERSION => '2.0-rc20';
 
 my $live_requested = 0;
 my $preview_requested = 0;
@@ -3146,7 +3146,14 @@ sub manual_probe_identity {
 # Discovery only: never echo cookies, headers, full body or environment. The
 # observed literal is a proposal for review, not an approved health contract.
 
+# A login prompt starts a line, possibly after a multi-line welcome banner.
+# Require the complete literal; never accept an arbitrary banner as a prompt.
+sub spider_prompt_matches {
+    my ($reply, $expect) = @_;
+    return $reply =~ /(?:\A|\r\n|\n|\r)\Q$expect\E/ ? 1 : 0;
+}
 sub observe_response {
+
     my ($type, $port) = @_;
     my $reply = '';
     my $ok = eval{
@@ -3164,8 +3171,7 @@ sub observe_response {
             die "read failed\n" unless defined $n;
             last unless $n;
             $reply .= $b;
-            last if $type eq 'banner' && (index($reply, 'login: ') == 0
-                || $reply =~ /[^\r\n]+\r?\n/);
+            last if $type eq 'banner' && spider_prompt_matches($reply, 'login: ');
             last if $type eq 'http' && $reply=~m{</title>}i;
         }
         close $sock;
@@ -3173,7 +3179,7 @@ sub observe_response {
     };
     alarm 0;
     fail('no usable response') unless $ok || length $reply;
-    if ($type eq 'banner' && index($reply, 'login: ') == 0) {
+    if ($type eq 'banner' && spider_prompt_matches($reply, 'login: ')) {
         return {type => 'prompt', port => $port, expect => 'login: '}
     }
     if ($type eq 'banner') {
@@ -3433,7 +3439,7 @@ sub probe_service {
             last unless $n;
             $reply .= $b;
             if ($p->{type} eq 'prompt') {
-                $matched = index($reply, $p->{expect}) == 0;
+                $matched = $r eq 'spider' ? spider_prompt_matches($reply, $p->{expect}) : index($reply, $p->{expect}) == 0;
                 last if $matched
             }
             elsif ($p->{type} eq 'banner') {
@@ -9312,7 +9318,7 @@ sub compatibility_check {
 
 sub usage {
     print <<'HELP';
-DXSpider Manager 2.0-rc19 — interactive install, update, backup and restore
+DXSpider Manager 2.0-rc20 — interactive install, update, backup and restore
   perl dxspider-manager.pl            Production menu; root and terminal required
   perl dxspider-manager.pl --preview  Preparation only (no service actions)
   perl dxspider-manager.pl --live     Explicit production mode (compatibility)
