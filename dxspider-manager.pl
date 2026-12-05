@@ -25,7 +25,7 @@
 # Optional: --startup-timeout=N (seconds per readiness phase; default 120).
 #
 # DXSpider copyright: Dirk Koopman G1TLH.
-# DXSpider Manager: Kin EA3CV - version 2.0-rc25 - 2026-12-05.
+# DXSpider Manager: Kin EA3CV - version 2.0-rc26 - 2026-12-05.
 #
 
 
@@ -48,7 +48,7 @@ use POSIX qw(WNOHANG setsid);
 use Time::HiRes qw(sleep clock_gettime CLOCK_MONOTONIC alarm);
 use Errno qw(ENOENT);
 
-use constant VERSION => '2.0-rc25';
+use constant VERSION => '2.0-rc26';
 
 my $live_requested = 0;
 my $preview_requested = 0;
@@ -123,10 +123,35 @@ sub fail {
     die "ERROR: $_[0]\n"
 }
 
+# Report the actual executable and wait status without exposing arbitrary
+# arguments (which may contain secrets). A timeout wrapper alone is not proof
+# of a timeout; 124 can also be the child's own exit code.
+sub command_failure_text {
+    my ($status,@cmd)=@_;
+    my $wrapped=@cmd && $cmd[0] eq 'timeout';
+    splice(@cmd,0,2) if $wrapped && @cmd>=3;
+    if (@cmd && $cmd[0] eq 'runuser') {
+        my $i=0; ++$i while $i<@cmd && $cmd[$i] ne '--';
+        splice(@cmd,0,$i+1) if $i<@cmd;
+    }
+    if (@cmd && $cmd[0] eq 'env') {
+        shift @cmd;
+        shift @cmd while @cmd && $cmd[0] =~ /\A[A-Za-z_][A-Za-z0-9_]*=/;
+    }
+    my $name=basename($cmd[0]//'unknown');
+    if ($name eq 'git') {
+        my $i=1;
+        $i+=2 while $i+1<@cmd && ($cmd[$i] eq '-c' || $cmd[$i] eq '-C');
+        $name.=" $cmd[$i]" if $i<@cmd && $cmd[$i] =~ /\A[a-z][a-z-]*\z/;
+    }
+    my $why=$status==-1?'execution/wait error':($status&127)?'signal '.($status&127):'exit '.($status>>8);
+    $why.=' (timeout wrapper: deadline or child exit 124)' if $wrapped && $status==124*256;
+    return "command failed: $name: $why";
+}
 sub run {
     my @cmd = @_;
     system { $cmd[0] } @cmd;
-    fail("command failed ($?): $cmd[0] $cmd[1]") if $? != 0
+    fail(command_failure_text($?, @cmd)) if $? != 0
 }
 
 sub capture_status {
@@ -141,7 +166,7 @@ sub capture_status {
 
 sub capture {
     my ($ok, $s) = capture_status(@_);
-    fail("command failed: $_[0] $_[1]") unless $ok;
+    fail(command_failure_text($?, @_)) unless $ok;
     return $s
 }
 
@@ -1458,9 +1483,44 @@ sub clean_git {
     run(git($r, 'fsck', '--full', '--no-dangling'));
     return undef;
 }
-# Git's ignored-directory reporting can escape pathspec exclusions. Filter
-# NUL-delimited records ourselves; disable rename collapsing so moves crossing
-# a persistence boundary still expose the nonpersistent side.
+# Git 2.17 status cannot disable rename detection. Decode porcelain v1 -z
+# pairs (destination then source) before applying persistence exclusions.
+# Emit separate records for the two changed paths of a rename. A copy does
+# not itself modify its source. Keep all other records verbatim.
+sub git_status_records {
+    my ($s)=@_;
+    return '' unless length($s);
+    fail('unterminated porcelain status') unless substr($s,-1) eq "\0";
+    my @in=split /\0/, $s, -1;
+    pop @in;
+    my @out;
+    my $add=sub {
+        my ($xy,$path)=@_;
+        fail('invalid porcelain path') unless defined($path) && length($path);
+        return if grep {under($path,$_) || $path eq "$_/"} @persistent;
+        push @out,"$xy $path";
+    };
+    for (my $i=0;$i<@in;++$i) {
+        my $rec=$in[$i];
+        fail('invalid porcelain status') unless $rec =~ /\A([ MADRCUT?!])([ MADRCUT?!]) (.+)\z/s;
+        my ($x,$y,$dst)=($1,$2,$3);
+        if ($x =~ /[RC]/ || $y =~ /[RC]/) {
+            fail('ambiguous porcelain rename/copy') if $x =~ /[RC]/ && $y =~ /[RC]/;
+            fail('missing porcelain source path') unless ++$i<@in && length($in[$i]);
+            my $from=$in[$i];
+            if ($x =~ /[RC]/) {
+                $add->('D ',$from) if $x eq 'R';
+                $add->('A'.$y,$dst);
+            } else {
+                $add->($x.($y eq 'R'?'D':' '),$from) if $y eq 'R' || $x ne ' ';
+                $add->(' A',$dst);
+            }
+        } else {
+            $add->($x.$y,$dst);
+        }
+    }
+    return @out ? join("\0",@out)."\0" : '';
+}
 sub local_changes {
     if ($home_fs && !$fs_child) {
         my @args = @_;
@@ -1468,19 +1528,18 @@ sub local_changes {
     }
     my ($r) = @_;
     return 'NO_GIT' unless -d "$r/.git" && !-l "$r/.git";
-    my $s = capture(git($r, 'status', '--porcelain=v1', '-z', '--no-renames',
-        '--untracked-files=all',
-        '--ignored=matching'));
-    my @out;
-    for my $rec (split /\0/, $s) {
-        fail('invalid porcelain status') unless $rec =~ /\A.. (.+)\z/s;
-        my $p = $1;
-        next if grep {under($p, $_) || $p eq "$_/"} @persistent;
-        push @out, $rec;
-    }
-    return @out?join("\0", @out)."\0":'';
+    my $s = capture(git($r, 'status', '--porcelain=v1', '-z',
+        '--untracked-files=all', '--ignored=matching'));
+    return git_status_records($s);
 }
 
+sub git_status_preflight {
+    my ($candidate)=@_;
+    my $delta=local_changes($candidate);
+    fail('Git status preflight: nonpersistent candidate changes or unavailable Git') if length($delta);
+    print "GIT STATUS PREFLIGHT PASS (production porcelain parser)\n";
+    return 1;
+}
 sub installed_git_changes {
     my ($tree) = @_;
     my $changes = eval { local_changes($tree) };
@@ -5075,6 +5134,10 @@ sub activate {
     ui_event('Checking SQLite read-only engine before stopping services');
     sqlite_preflight(($j->{operation}//'update') eq 'restore'?"$tw/candidate":$root);
 
+    if (($j->{operation}//'update') ne 'restore') {
+        ui_event('Checking Git status compatibility before stopping services');
+        git_status_preflight("$tw/candidate");
+    }
     $j->{services} = service_plan();
     save_manual_environments();
     ui_event('Stopping services in dependency order');
@@ -9577,7 +9640,7 @@ sub compatibility_check {
 
 sub usage {
     print <<'HELP';
-DXSpider Manager 2.0-rc25 — interactive install, update, backup and restore
+DXSpider Manager 2.0-rc26 — interactive install, update, backup and restore
   perl dxspider-manager.pl            Production menu; root and terminal required
   perl dxspider-manager.pl --preview  Preparation only (no service actions)
   perl dxspider-manager.pl --live     Explicit production mode (compatibility)
