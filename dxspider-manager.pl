@@ -25,7 +25,7 @@
 # Optional: --startup-timeout=N (seconds per readiness phase; default 120).
 #
 # DXSpider copyright: Dirk Koopman G1TLH.
-# DXSpider Manager: Kin EA3CV - version 2.0-rc24 - 2026-12-05.
+# DXSpider Manager: Kin EA3CV - version 2.0-rc25 - 2026-12-05.
 #
 
 
@@ -48,7 +48,7 @@ use POSIX qw(WNOHANG setsid);
 use Time::HiRes qw(sleep clock_gettime CLOCK_MONOTONIC alarm);
 use Errno qw(ENOENT);
 
-use constant VERSION => '2.0-rc24';
+use constant VERSION => '2.0-rc25';
 
 my $live_requested = 0;
 my $preview_requested = 0;
@@ -2529,6 +2529,13 @@ sub copy_normalized_restore {
 
 # Probe the actual engine, not its version string or mere presence.
 # Only a private synthetic database is used for write tests.
+# Older JSON::PP defaults reject top-level strings. Only log strings use
+# this separate encoder; never change the journal encoder/decoder policy.
+sub json_log_string {
+    my ($value)=@_;
+    fail('invalid JSON log string') unless defined($value) && !ref($value);
+    return JSON::PP->new->ascii->allow_nonref(1)->encode("$value");
+}
 sub sqlite_command {
     my ($engine,$db,$sql,$ro)=@_;
     if ($engine eq 'cli') {
@@ -2606,6 +2613,33 @@ sub sqlite_engine {
                     : "SQLITE PREFLIGHT FAIL: no verified read-only engine\n";
     return $selected;
 }
+# Exercise the real copy/integrity/logging path before stopping any service.
+# Only the private synthetic tree is inspected by SQLite; no live DB is opened.
+sub sqlite_preflight_copy {
+    my ($engine)=@_;
+    require File::Temp;
+    my $tmp=File::Temp::tempdir('sqlite-copy-preflight-XXXXXX',DIR=>$work,CLEANUP=>0);
+    my $ok=eval {
+        for my $p (@persistent) {
+            mkdir("$tmp/$p",0700) or fail("SQLite preflight directory $p: $!");
+        }
+        my $file="$tmp/local_data/dxs probe.db";
+        sqlite_probe_engine($engine,$file);
+        my @seen=@{inventory_sizes($tmp,1,1,@persistent)->{dbs}};
+        fail('SQLite copy preflight fixture not detected') unless @seen==1 && $seen[0] eq $file;
+        my $sha=sha256_hex(read_file($file));
+        sqlite_check($tmp,$engine,"$tmp/sqlite-check");
+        fail('SQLite preflight source changed') unless sha256_hex(read_file($file)) eq $sha;
+        1;
+    };
+    my $err=$@;
+    my $cleanup;
+    remove_tree($tmp,{safe=>1,error=>\$cleanup});
+    fail('SQLite copy preflight scratch cleanup failed') if ($cleanup && @$cleanup) || exists_path($tmp);
+    die $err unless $ok;
+    print "SQLITE COPY PREFLIGHT PASS engine=$engine uid=$> gid=".(0+$))."\n";
+    return 1;
+}
 sub sqlite_preflight {
     my ($tree)=@_;
     return owner_file_call(sub {sqlite_preflight($tree)}) if $home_fs && !$fs_child;
@@ -2614,6 +2648,7 @@ sub sqlite_preflight {
     return print "SQLITE PREFLIGHT: no database signatures observed\n" unless @db;
     my $engine=sqlite_engine();
     fail('SQLite preflight: no verified read-only engine') unless $engine || $fixture;
+    sqlite_preflight_copy($engine) if $engine;
     return 1;
 }
 sub sqlite_integrity_output {
@@ -2628,16 +2663,16 @@ sub sqlite_check {
         my @args = @_;
         return owner_file_call(sub {sqlite_check(@args)});
     }
-    my ($tree) = @_;
+    my ($tree,$verified_engine,$scratch_dir) = @_;
     my @db = @{inventory_sizes($tree, 1, 1, @persistent)->{dbs}};
     return print "SQLITE: no database signatures found\n" unless @db;
-    my $engine = sqlite_engine();
+    my $engine = defined($verified_engine) ? $verified_engine : sqlite_engine();
     if (!$engine) {
         print "SQLITE: ".scalar(@db)." database(s); integrity check unavailable (no verified read-only SQLite engine)\n";
         fail('SQLite integrity engine unavailable') unless $fixture;
         return
     }
-    my $dir = "$work/sqlite-check";
+    my $dir = defined($scratch_dir) ? $scratch_dir : "$work/sqlite-check";
     mkdir($dir, 0700) or fail('SQLite scratch directory');
     my $n = 0;
     for my $db (@db) {
@@ -2659,10 +2694,10 @@ sub sqlite_check {
         run('cp', '-a', '--', @$_) for @copy;
         # Only this disposable copy is opened. WAL/SHM and rollback journals in
         # the original and candidate are never removed or altered by SQLite checks.
-        my $out = sqlite_integrity_output($engine,"$d/db",$json->encode(substr($db,length($tree)+1)));
-        fail('SQLite integrity_check failed for '.$json->encode(substr($db, length($tree)+1)))
+        my $out = sqlite_integrity_output($engine,"$d/db",json_log_string(substr($db,length($tree)+1)));
+        fail('SQLite integrity_check failed for '.json_log_string(substr($db, length($tree)+1)))
             unless $out eq "ok\n";
-        print 'SQLITE OK ', $json->encode(substr($db, length($tree)+1)), " engine=$engine\n";
+        print 'SQLITE OK ', json_log_string(substr($db, length($tree)+1)), " engine=$engine\n";
         remove_candidate_part($d);
         sync_dir($dir);
     }
@@ -5685,7 +5720,7 @@ sub reconciliation_report {
                 '--itemize-changes', '--out-format=%i %n%L', '--', "$tw/failed/$d/", "$root/$d/");
             my @lines = grep {length} split /\n/, $out;
             print 'RECONCILIATION COMPARISON ', $d, ' complete=', $ok?1:0, "\n";
-            print $json->encode($_), "\n" for @lines;
+            print json_log_string($_), "\n" for @lines;
             my @sample = @lines > 5 ? @lines[0..4] : @lines;
             push @result, {dir => $d, count => scalar(@lines), complete => $ok?1:0,
                 sample => \@sample};
@@ -9542,7 +9577,7 @@ sub compatibility_check {
 
 sub usage {
     print <<'HELP';
-DXSpider Manager 2.0-rc24 — interactive install, update, backup and restore
+DXSpider Manager 2.0-rc25 — interactive install, update, backup and restore
   perl dxspider-manager.pl            Production menu; root and terminal required
   perl dxspider-manager.pl --preview  Preparation only (no service actions)
   perl dxspider-manager.pl --live     Explicit production mode (compatibility)
