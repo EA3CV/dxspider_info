@@ -25,7 +25,7 @@
 # Optional: --startup-timeout=N (seconds per readiness phase; default 120).
 #
 # DXSpider copyright: Dirk Koopman G1TLH.
-# DXSpider Manager: Kin EA3CV - version 2.0-rc26 - 2026-12-05.
+# DXSpider Manager: Kin EA3CV - version 2.0-rc28 - 2026-12-05.
 #
 
 
@@ -48,7 +48,7 @@ use POSIX qw(WNOHANG setsid);
 use Time::HiRes qw(sleep clock_gettime CLOCK_MONOTONIC alarm);
 use Errno qw(ENOENT);
 
-use constant VERSION => '2.0-rc26';
+use constant VERSION => '2.0-rc28';
 
 my $live_requested = 0;
 my $preview_requested = 0;
@@ -96,7 +96,7 @@ GetOptions(
 ) or die "Invalid arguments\n";
 die "Unexpected arguments\n" if @ARGV;
 my $script = realpath($0) or die "Cannot resolve executable\n";
-my $json = JSON::PP->new->canonical->ascii;
+my $json = JSON::PP->new->canonical->ascii->allow_nonref(0);
 my ($root, $work, $lock, $j, $fixture, $owner, $group);
 my $systemd_fixture;
 our $approved_services;
@@ -1374,6 +1374,14 @@ sub needs_version_tags {
         && read_file("$r/perl/cluster.pl") =~  /\bgit\s+--git-dir=\$root\/\.git\s+describe\s+--long\b/;
 }
 
+# Version metadata is optional when cluster.pl does not use Git version tags.
+# Compare absence explicitly; never serialize a top-level undef or scalar.
+sub version_metadata_equal {
+    my ($actual,$expected)=@_;
+    return 1 if !defined($actual) && !defined($expected);
+    return 0 unless ref($actual) eq 'HASH' && ref($expected) eq 'HASH';
+    return $json->encode($actual) eq $json->encode($expected);
+}
 sub version_identity {
     if ($home_fs && !$fs_child) {
         my @args = @_;
@@ -1680,7 +1688,7 @@ sub stage_git {
                 my $second = clean_git($dest, $head, $branch, $url, 1);
                 $repair = $second if $second;
                 fail('version metadata changed during integrity check')
-                    unless $json->encode(version_identity($dest)) eq $json->encode($version_meta);
+                    unless version_metadata_equal(version_identity($dest), $version_meta);
                 $j->{git_version_metadata} = $version_meta;
             }
             clean_git($dest, $head, $branch, $url) if $repair || $version_meta;
@@ -2459,7 +2467,7 @@ sub normalization_audit {
     print '  ', $_, ': ', $counts{$_}, "\n" for sort keys %counts;
     print '  MODE ', $_, ': ', $modes{$_}, "\n" for sort keys %modes;
     print '  DIFFERENT ', $json->encode($_), "\n" for @bad;
-    print '  BLOCK ', $json->encode($_), "\n" for @blocked;
+    print '  BLOCK ', json_log_string($_), "\n" for @blocked;
     return {total => $total, counts => \%counts, different => scalar(@bad),
         modes => \%modes, not_preservable => $not_preservable, blocked => scalar(@blocked)};
 }
@@ -3207,7 +3215,7 @@ sub host_inventory {
         printf "%s pid=%s start=%s uid=%s gid=%s reason=%s argc=%d cwd=%s (argv omitted)\n",
             $kind?'MANUAL DXSPIDER':manual_candidate($p)?'MANUAL DXSPIDER CANDIDATE':'UNMANAGED',
             @$p{qw(pid start uid gid)}, $q->[1], scalar(@{$p->{argv}}), under($p->{cwd},
-            $root)?$json->encode($p->{cwd}):'(outside installation)';
+            $root)?json_log_string($p->{cwd}):'(outside installation)';
         $blocked = 1
     }
     print "MANUAL/UNKNOWN RESTART: requires verified plan; production disabled\n" if $blocked;
@@ -5113,7 +5121,7 @@ sub activate {
             return 1;
         });
         fail('staged Git version metadata changed')
-        unless $json->encode(version_identity("$tw/candidate")) eq $json->encode($j->{git_version_metadata});
+        unless version_metadata_equal(version_identity("$tw/candidate"), $j->{git_version_metadata});
         # The operator approved this immutable commit and its local version tags.
         # A subsequent upstream advance does not invalidate the staged checkout.
     }
@@ -5210,7 +5218,7 @@ sub activate {
         'remote.origin.url') eq $j->{remote};
         run(git($candidate, 'fsck', '--full', '--no-dangling'));
         fail('candidate Git version metadata changed')
-        unless $json->encode(version_identity($candidate)) eq $json->encode($j->{git_version_metadata});
+        unless version_metadata_equal(version_identity($candidate), $j->{git_version_metadata});
         unless ($normalize) {
             owner_file_call(sub {
                 my @s = stat($root);
@@ -5293,7 +5301,7 @@ sub activate {
         'HEAD') eq $j->{head} && git_value($root, 'symbolic-ref',
         'HEAD') eq "refs/heads/$j->{branch}";
     fail('active Git version metadata changed')
-        unless $json->encode(version_identity($root)) eq $json->encode($j->{git_version_metadata});
+        unless version_metadata_equal(version_identity($root), $j->{git_version_metadata});
     checkpoint('VERIFIED');
     sync_tree($root);
     checkpoint('COMMITTED');
@@ -6382,7 +6390,7 @@ sub git_prepare_check {
     stage_git();
     clean_git("$work/candidate", $j->{head}, $branch, $j->{remote});
     fail('Git check version metadata changed')
-        unless $json->encode(version_identity("$work/candidate")) eq $json->encode($j->{git_version_metadata});
+        unless version_metadata_equal(version_identity("$work/candidate"), $j->{git_version_metadata});
     fail('Git check HEAD changed') unless same(remote_head($j->{remote}, $branch), $j->{head});
     $j->{candidate_sha} = manifest("$work/candidate", '.');
     sync_tree("$work/candidate");
@@ -7422,7 +7430,7 @@ sub restore_candidate_check {
     fail('restore revision changed') unless git_value($path, 'rev-parse', 'HEAD') eq $j->{head}
         && git_value($path, 'symbolic-ref', 'HEAD') eq "refs/heads/$j->{branch}";
     fail('restore version metadata changed')
-        unless $json->encode(version_identity($path)) eq $json->encode($j->{git_version_metadata});
+        unless version_metadata_equal(version_identity($path), $j->{git_version_metadata});
 }
 
 sub restore_prepare {
@@ -9640,7 +9648,7 @@ sub compatibility_check {
 
 sub usage {
     print <<'HELP';
-DXSpider Manager 2.0-rc26 — interactive install, update, backup and restore
+DXSpider Manager 2.0-rc28 — interactive install, update, backup and restore
   perl dxspider-manager.pl            Production menu; root and terminal required
   perl dxspider-manager.pl --preview  Preparation only (no service actions)
   perl dxspider-manager.pl --live     Explicit production mode (compatibility)
