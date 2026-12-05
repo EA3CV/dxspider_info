@@ -25,7 +25,7 @@
 # Optional: --startup-timeout=N (seconds per readiness phase; default 120).
 #
 # DXSpider copyright: Dirk Koopman G1TLH.
-# DXSpider Manager: Kin EA3CV - version 2.0-rc22 - 2026-12-05.
+# DXSpider Manager: Kin EA3CV - version 2.0-rc23 - 2026-12-05.
 #
 
 
@@ -48,7 +48,7 @@ use POSIX qw(WNOHANG setsid);
 use Time::HiRes qw(sleep clock_gettime CLOCK_MONOTONIC alarm);
 use Errno qw(ENOENT);
 
-use constant VERSION => '2.0-rc22';
+use constant VERSION => '2.0-rc23';
 
 my $live_requested = 0;
 my $preview_requested = 0;
@@ -262,6 +262,20 @@ sub path_check {
 sub find_tool {
     my ($t) = @_;
     return (grep {-x $_ && !-d $_} map {"$_/$t"} split /:/, $ENV{PATH})[0]
+}
+
+# rsync < 3.1.3 does not interpret a negative modify-window correctly.
+# The independent PAX SHA-256 manifest remains nanosecond-exact on every ABI.
+sub rsync_window_from_version {
+    my ($text) = @_;
+    fail('cannot determine rsync version') unless defined($text)
+        && $text =~ /\Arsync\s+version\s+([0-9]+)\.([0-9]+)\.([0-9]+)(?=\s|\z)/;
+    my ($major,$minor,$patch) = (0+$1,0+$2,0+$3);
+    return ($major > 3 || ($major == 3 && ($minor > 1 || ($minor == 1 && $patch >= 3))))
+        ? '--modify-window=-1' : '--modify-window=0';
+}
+sub rsync_modify_window {
+    return rsync_window_from_version(capture('rsync','--version'));
 }
 
 sub tools_check {
@@ -2193,6 +2207,79 @@ sub autonomous_backup_points {
     return @p;
 }
 
+# Synthetic same-filesystem probe; never read or write the running tree.
+# Use the same credentials and manifest implementation as the real copy.
+# A failure occurs before STOPPING, without a service rollback.
+sub rsync_copy_preflight {
+    my ($normalized) = @_;
+    return owner_file_call(sub {rsync_copy_preflight($normalized)}, $normalized?1:0)
+        if !$fs_child && ($home_fs || ($normalized && $owner));
+    require File::Temp;
+    my $parent = "$work/".($fs_child?'tmp-owner':'tmp-root');
+    my @st = lstat($parent);
+    fail('unsafe rsync probe directory') unless @st && S_ISDIR($st[2])
+        && $st[4] == $> && !($st[2]&0077);
+    my $tmp = File::Temp::tempdir('rsync-preflight-XXXXXX', DIR=>$parent, CLEANUP=>0);
+    my ($a,$b,$c) = ("$tmp/source","$tmp/relative","$tmp/full");
+    my $ok = eval {
+        my $window = rsync_modify_window();
+        print "RSYNC PREFLIGHT $window uid=$> gid=".(0+$))."\n";
+        for my $p ($a,$b,$c,(map {"$a/$_"} @persistent),"$a/local_data/sub") {
+            mkdir($p,0700) or fail("rsync probe mkdir $p: $!");
+        }
+        write_file("$a/local/test", "DXSpider synthetic copy preflight\n");
+        write_file("$a/scripts/startup", "synthetic\n");
+        link("$a/local/test","$a/local_data/hardlink") or fail("rsync probe hardlink: $!");
+        symlink('../local/test',"$a/local_data/symlink") or fail("rsync probe symlink: $!");
+        chmod(02775,"$a/local","$a/local_data") == 2 or fail('rsync probe SGID');
+        chmod(0750,"$a/scripts/startup") == 1 or fail('rsync probe executable mode');
+        # Optional metadata fixtures; a filesystem without ACL/xattr support is
+        # not rejected solely for missing optional test facilities.
+        for my $spec (['setfacl','-m','u:0:r--'],['setfattr','-n','user.dxs_probe','-v','dxs']) {
+            my ($tool,@args) = @$spec;
+            if (find_tool($tool)) {
+                my ($supported) = capture_status($tool,@args,"$a/local/test");
+                print "RSYNC PREFLIGHT $tool fixture ".($supported?'enabled':'unavailable')."\n";
+            } else { print "RSYNC PREFLIGHT $tool fixture unavailable\n"; }
+        }
+        run('touch','-h','-m','-d','@946684800.123456789',
+            "$a/local/test","$a/local_data/symlink","$a/scripts/startup","$a/local_data/sub",
+            (map {"$a/$_"} @persistent),$a);
+        my @map = $normalized ? (':normalized-owners') : ();
+        my @args = ('--numeric-ids',($normalized?("--chown=$owner:$group"):()),$window);
+        my $before = manifest($a,'.');
+        my $expected = manifest($a,@map,@persistent);
+        my $whole = manifest($a,@map,'.');
+        my @relative = ('--',map("$a/./$_",@persistent),"$b/");
+        run('rsync','-aHAXR',@args,@relative);
+        fail('rsync preflight relative copy manifest mismatch') unless manifest($b,@persistent) eq $expected;
+        my $diff = capture('rsync','-aHAXRnic','--delete',@args,@relative);
+        fail("rsync preflight relative verification mismatch: $diff") if length $diff;
+        if ($normalized) {
+            my @root_args = (@args,'--exclude=*','--',"$a/","$b/");
+            run('rsync','-dptAX',@root_args);
+            my $root_diff = capture('rsync','-dptAXnic',@root_args);
+            fail("rsync preflight root verification mismatch: $root_diff") if length $root_diff;
+            fail('rsync preflight root copy manifest mismatch') unless manifest($b,'.') eq $whole;
+        }
+        # Also exercise the full-tree copy shape used by backup/restore.
+        my @full = ('--',"$a/","$c/");
+        run('rsync','-aHAX',@args,@full);
+        fail('rsync preflight full copy manifest mismatch') unless manifest($c,'.') eq $whole;
+        $diff = capture('rsync','-aHAXnic','--delete',@args,@full);
+        fail("rsync preflight full verification mismatch: $diff") if length $diff;
+        fail('rsync preflight source changed') unless manifest($a,'.') eq $before;
+        1;
+    };
+    my $error = $@;
+    my $cleanup;
+    remove_tree($tmp,{safe=>1,error=>\$cleanup});
+    fail('rsync preflight scratch cleanup failed') if ($cleanup && @$cleanup) || exists_path($tmp);
+    die $error unless $ok;
+    print "RSYNC PREFLIGHT PASS (strict PAX SHA-256 and independent rsync verification)\n";
+    return 1;
+}
+
 sub copy_backup {
     if ($home_fs && !$fs_child) {
         my @args = @_;
@@ -2202,7 +2289,7 @@ sub copy_backup {
     my $sha = manifest($src, ':backup', '.');
     fail('backup target already exists') if exists_path($dst);
     mkdir($dst, 0700) or fail("backup mkdir $dst: $!");
-    run('rsync', '-aHAX', '--numeric-ids', '--modify-window=-1', backup_filters(), '--', "$src/",
+    run('rsync', '-aHAX', '--numeric-ids', rsync_modify_window(), backup_filters(), '--', "$src/",
         "$dst/");
     for my $p (@backup_empty) {
         my $d = "$dst/$p";
@@ -2215,7 +2302,7 @@ sub copy_backup {
     fail('backup mismatch') unless manifest($dst, ':backup', '.') eq $sha && manifest($src,
         ':backup',
         '.') eq $sha;
-    my $diff = capture('rsync', '-aHAXnic', '--numeric-ids', '--modify-window=-1', '--delete',
+    my $diff = capture('rsync', '-aHAXnic', '--numeric-ids', rsync_modify_window(), '--delete',
         backup_filters(), '--', "$src/", "$dst/");
     fail("backup metadata mismatch: $diff") if length $diff;
     return $sha;
@@ -2259,7 +2346,7 @@ sub copy_persistent {
     fail('persistent SHA-256 mismatch') unless $before eq $after && $after eq $new;
     # Independent rsync metadata/content comparison; -R preserves relative paths
     # across the six roots, and -H validates hardlinks within the copy set.
-    my $diff = capture('rsync', '-aHAXRnic', '--modify-window=-1', '--delete', '--', map("$a/./$_",
+    my $diff = capture('rsync', '-aHAXRnic', rsync_modify_window(), '--delete', '--', map("$a/./$_",
         @persistent), "$b/");
     fail("metadata or content mismatch: $diff") if length $diff;
     return $new;
@@ -2397,7 +2484,7 @@ sub copy_normalized_persistent {
         remove_candidate_part("$b/$part");
     }
     inject('copy');
-    my @args = ('--numeric-ids', "--chown=$owner:$group", '--modify-window=-1', '--',
+    my @args = ('--numeric-ids', "--chown=$owner:$group", rsync_modify_window(), '--',
         map("$a/./$_", @persistent), "$b/");
     run('rsync', '-aHAXR', @args);
     fail('source persistence changed during normalized copy') unless manifest($a, @persistent) eq $before;
@@ -2407,7 +2494,7 @@ sub copy_normalized_persistent {
     # Preserve the old tree's root access mode and ACL; do not transfer any
     # of its nonpersistent entries. rsync -d operates on this directory only.
     my @root_args = ('--numeric-ids', "--chown=$owner:$group",
-        '--modify-window=-1', '--exclude=*', '--', "$a/", "$b/");
+        rsync_modify_window(), '--exclude=*', '--', "$a/", "$b/");
     run('rsync', '-dptAX', @root_args);
     my $root_diff = capture('rsync', '-dptAXnic', @root_args);
     fail("candidate root metadata mismatch: $root_diff") if length $root_diff;
@@ -2426,7 +2513,7 @@ sub copy_normalized_restore {
     fail('restore point changed') unless manifest($source, '.') eq $sha;
     my $mapped = manifest($source, ':normalized-owners', '.');
     mkdir($dest, 0700) or fail("restore candidate directory: $!");
-    my @args = ('--numeric-ids', "--chown=$owner:$group", '--modify-window=-1', '--',
+    my @args = ('--numeric-ids', "--chown=$owner:$group", rsync_modify_window(), '--',
         "$source/", "$dest/");
     run('rsync', '-aHAX', @args);
     fail('normalized restore copy mismatch') unless manifest($dest, '.') eq $mapped
@@ -4863,6 +4950,8 @@ sub activate {
             && $json->encode($plan) ne $json->encode($j->{dxvars_plan});
         $j->{dxvars_plan}=$plan;
     }
+    ui_event('Checking rsync copy compatibility before stopping services');
+    rsync_copy_preflight($normalize || $j->{normalize_restore});
     $j->{services} = service_plan();
     save_manual_environments();
     ui_event('Stopping services in dependency order');
@@ -9365,7 +9454,7 @@ sub compatibility_check {
 
 sub usage {
     print <<'HELP';
-DXSpider Manager 2.0-rc22 — interactive install, update, backup and restore
+DXSpider Manager 2.0-rc23 — interactive install, update, backup and restore
   perl dxspider-manager.pl            Production menu; root and terminal required
   perl dxspider-manager.pl --preview  Preparation only (no service actions)
   perl dxspider-manager.pl --live     Explicit production mode (compatibility)
