@@ -25,7 +25,7 @@
 # Optional: --startup-timeout=N (seconds per readiness phase; default 120).
 #
 # DXSpider copyright: Dirk Koopman G1TLH.
-# DXSpider Manager: Kin EA3CV - version 2.0-rc23 - 2026-12-05.
+# DXSpider Manager: Kin EA3CV - version 2.0-rc24 - 2026-12-05.
 #
 
 
@@ -48,7 +48,7 @@ use POSIX qw(WNOHANG setsid);
 use Time::HiRes qw(sleep clock_gettime CLOCK_MONOTONIC alarm);
 use Errno qw(ENOENT);
 
-use constant VERSION => '2.0-rc23';
+use constant VERSION => '2.0-rc24';
 
 my $live_requested = 0;
 my $preview_requested = 0;
@@ -2527,11 +2527,100 @@ sub copy_normalized_restore {
     return manifest($dest, '.');
 }
 
+# Probe the actual engine, not its version string or mere presence.
+# Only a private synthetic database is used for write tests.
+sub sqlite_command {
+    my ($engine,$db,$sql,$ro)=@_;
+    if ($engine eq 'cli') {
+        my $cli=find_tool('sqlite3') or fail('SQLite CLI disappeared');
+        return ($cli,'-batch','-bail','-init','/dev/null',($ro?('-readonly'):()),$db,$sql);
+    }
+    fail('unknown SQLite engine') unless $engine eq 'dbi';
+    return ($^X,'-MDBI','-MDBD::SQLite','-e',
+        'my ($p,$sql,$ro)=@ARGV; my $h=DBI->connect("dbi:SQLite:dbname=$p","","",{RaiseError=>1,PrintError=>0,sqlite_open_flags=>($ro?1:6)}); if ($sql =~ /\A(?:SELECT|PRAGMA)\b/i) {my $r=$h->selectcol_arrayref($sql); print join("\n",@$r),"\n";} else { my $ok=eval {$h->do($sql);1}; if (!$ok) {my $err=$@; my $code=$h->err||0; if ($ro && ($code & 255)==8) {print STDERR $err; $h->disconnect; exit 1;} die $err;} } $h->disconnect or die "SQLite disconnect failed\n";',
+        $db,$sql,$ro?1:0);
+}
+sub sqlite_exec {
+    my ($seconds,@cmd)=@_;
+    my @exec=('timeout',"$seconds",@cmd);
+    open my $h,'-|',@exec or fail("exec SQLite timeout: $!");
+    binmode $h;
+    local $/;
+    my $out=<$h>//'';
+    close $h;
+    my $status=$?;
+    return ($status,$out);
+}
+sub sqlite_status_description {
+    my ($s,$limit)=@_;
+    return 'wait failed' if $s == -1;
+    return 'signal '.($s & 127) if $s & 127;
+    my $code=$s >> 8;
+    return "timeout after ${limit}s (exit 124)" if $code==124;
+    return "exit $code";
+}
+sub sqlite_probe_engine {
+    my ($engine,$db)=@_;
+    my ($status,$out);
+    my @operations=(
+        ['CREATE TABLE dxs_probe (n INTEGER);',0,''],
+        ['INSERT INTO dxs_probe VALUES (7);',0,''],
+        ['PRAGMA integrity_check;',1,"ok\n"],
+        ['SELECT n FROM dxs_probe;',1,"7\n"],
+    );
+    for my $op (@operations) {
+        ($status,$out)=sqlite_exec(20,sqlite_command($engine,$db,$op->[0],$op->[1]));
+        fail("SQLite $engine probe $op->[0]: ".sqlite_status_description($status,20)) if $status;
+        fail("SQLite $engine probe unexpected result for $op->[0]") unless $out eq $op->[2];
+    }
+    my $before=sha256_hex(read_file($db));
+    print "SQLITE PROBE $engine: expecting read-only write rejection on synthetic database\n";
+    ($status,$out)=sqlite_exec(20,sqlite_command($engine,$db,'INSERT INTO dxs_probe VALUES (8);',1));
+    # CLI exits 1 on an SQL error; DBI explicitly exits 1 on SQLITE_READONLY.
+    # A timeout/signal/exec failure is never accepted as a read-only rejection.
+    fail("SQLite $engine probe did not reject writing safely: ".sqlite_status_description($status,20))
+        unless $status == (1 << 8);
+    fail("SQLite $engine probe database changed on read-only connection") unless sha256_hex(read_file($db)) eq $before;
+    ($status,$out)=sqlite_exec(20,sqlite_command($engine,$db,'SELECT n FROM dxs_probe;',1));
+    fail("SQLite $engine probe read-back failed") if $status || $out ne "7\n";
+    return 1;
+}
 sub sqlite_engine {
-    return 'cli' if find_tool('sqlite3');
-    my ($ok) = capture_status($^X, '-e',
-        'exit(eval { require DBI; require DBD::SQLite; 1 } ? 0 : 1)');
-    return $ok?'dbi':'';
+    require File::Temp;
+    my $tmp=File::Temp::tempdir('sqlite-preflight-XXXXXX',DIR=>$work,CLEANUP=>0);
+    my $selected='';
+    my @engines;
+    push @engines,'cli' if find_tool('sqlite3');
+    my ($status)=sqlite_exec(20,$^X,'-e','exit(eval {require DBI; require DBD::SQLite; 1}?0:1)');
+    push @engines,'dbi' unless $status;
+    for my $engine (@engines) {
+        my $ok=eval {sqlite_probe_engine($engine,"$tmp/$engine.db");1};
+        if ($ok) { $selected=$engine; last; }
+        my $err=$@; $err =~ s/[\r\n]+/ /g;
+        print "SQLITE PROBE $engine REJECTED: $err\n";
+    }
+    my $cleanup;
+    remove_tree($tmp,{safe=>1,error=>\$cleanup});
+    fail('SQLite probe scratch cleanup failed') if ($cleanup && @$cleanup) || exists_path($tmp);
+    print $selected ? "SQLITE PREFLIGHT PASS engine=$selected uid=$> gid=".(0+$))."\n"
+                    : "SQLITE PREFLIGHT FAIL: no verified read-only engine\n";
+    return $selected;
+}
+sub sqlite_preflight {
+    my ($tree)=@_;
+    return owner_file_call(sub {sqlite_preflight($tree)}) if $home_fs && !$fs_child;
+    # Live inventory is an estimate; do not open real DBs using SQLite here.
+    my @db=@{inventory_sizes($tree,0,1,@persistent)->{dbs}};
+    return print "SQLITE PREFLIGHT: no database signatures observed\n" unless @db;
+    my $engine=sqlite_engine();
+    fail('SQLite preflight: no verified read-only engine') unless $engine || $fixture;
+    return 1;
+}
+sub sqlite_integrity_output {
+    my ($engine,$db,$label)=@_;
+    my ($status,$out)=sqlite_exec(900,sqlite_command($engine,$db,'PRAGMA integrity_check;',1));
+    fail("SQLite integrity command failed: engine=$engine database=$label operation=PRAGMA integrity_check ".sqlite_status_description($status,900)) if $status;
+    return $out;
 }
 
 sub sqlite_check {
@@ -2544,7 +2633,7 @@ sub sqlite_check {
     return print "SQLITE: no database signatures found\n" unless @db;
     my $engine = sqlite_engine();
     if (!$engine) {
-        print "SQLITE: ".scalar(@db)." database(s); integrity check unavailable (no sqlite3 or DBI/DBD::SQLite)\n";
+        print "SQLITE: ".scalar(@db)." database(s); integrity check unavailable (no verified read-only SQLite engine)\n";
         fail('SQLite integrity engine unavailable') unless $fixture;
         return
     }
@@ -2570,11 +2659,7 @@ sub sqlite_check {
         run('cp', '-a', '--', @$_) for @copy;
         # Only this disposable copy is opened. WAL/SHM and rollback journals in
         # the original and candidate are never removed or altered by SQLite checks.
-        my @cmd = $engine eq 'cli'?('sqlite3', '-batch', '-readonly', "$d/db",
-            'PRAGMA integrity_check;'):
-        ($^X, '-MDBI', '-MDBD::SQLite', '-e',
-            'my $p=shift;my $h=DBI->connect("dbi:SQLite:dbname=$p","","",{RaiseError=>1,PrintError=>0,sqlite_open_flags=>1});my $r=$h->selectcol_arrayref("PRAGMA integrity_check");print join("\n",@$r),"\n";$h->disconnect;', "$d/db");
-        my $out = capture('timeout', '900', @cmd);
+        my $out = sqlite_integrity_output($engine,"$d/db",$json->encode(substr($db,length($tree)+1)));
         fail('SQLite integrity_check failed for '.$json->encode(substr($db, length($tree)+1)))
             unless $out eq "ok\n";
         print 'SQLITE OK ', $json->encode(substr($db, length($tree)+1)), " engine=$engine\n";
@@ -4952,6 +5037,9 @@ sub activate {
     }
     ui_event('Checking rsync copy compatibility before stopping services');
     rsync_copy_preflight($normalize || $j->{normalize_restore});
+    ui_event('Checking SQLite read-only engine before stopping services');
+    sqlite_preflight(($j->{operation}//'update') eq 'restore'?"$tw/candidate":$root);
+
     $j->{services} = service_plan();
     save_manual_environments();
     ui_event('Stopping services in dependency order');
@@ -9454,7 +9542,7 @@ sub compatibility_check {
 
 sub usage {
     print <<'HELP';
-DXSpider Manager 2.0-rc23 — interactive install, update, backup and restore
+DXSpider Manager 2.0-rc24 — interactive install, update, backup and restore
   perl dxspider-manager.pl            Production menu; root and terminal required
   perl dxspider-manager.pl --preview  Preparation only (no service actions)
   perl dxspider-manager.pl --live     Explicit production mode (compatibility)
