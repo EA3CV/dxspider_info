@@ -25,7 +25,7 @@
 # Optional: --startup-timeout=N (seconds per readiness phase; default 120).
 #
 # DXSpider copyright: Dirk Koopman G1TLH.
-# DXSpider Manager: Kin EA3CV - version 2.0-rc21 - 2026-12-04.
+# DXSpider Manager: Kin EA3CV - version 2.0-rc22 - 2026-12-05.
 #
 
 
@@ -48,7 +48,7 @@ use POSIX qw(WNOHANG setsid);
 use Time::HiRes qw(sleep clock_gettime CLOCK_MONOTONIC alarm);
 use Errno qw(ENOENT);
 
-use constant VERSION => '2.0-rc21';
+use constant VERSION => '2.0-rc22';
 
 my $live_requested = 0;
 my $preview_requested = 0;
@@ -3658,20 +3658,54 @@ sub boot_id {
     return $b
 }
 
+# Linux v5.4 x86 syscall tables: i386 and native x86-64.
+# Select the Perl ABI, not uname (which can report a different kernel ABI).
+sub pidfd_x86_fallback {
+    my ($os, $arch, $ptrsize) = @_;
+    return unless $os eq 'linux';
+    return (434, 424) if ($ptrsize == 4 && $arch =~ /\Ai[3-6]86-linux(?:-|\z)/)
+        || ($ptrsize == 8 && $arch =~ /\Ax86_64-linux(?:-|\z)/);
+    return;
+}
 sub pidfd_numbers {
-    my $ok = eval {
-        require 'syscall.ph';
-        1
-    };
-    fail('manual lifecycle requires Linux pidfd syscall definitions') unless $ok
-        && defined(&SYS_pidfd_open) && defined(&SYS_pidfd_send_signal);
-    return (SYS_pidfd_open(), SYS_pidfd_send_signal());
+    use feature 'state';
+    state $verified;
+    return @$verified if $verified;
+    fail('manual lifecycle requires Linux') unless $^O eq 'linux';
+    my $ok = eval { require 'syscall.ph'; 1 };
+    my ($op, $sig);
+    if ($ok && defined(&SYS_pidfd_open) && defined(&SYS_pidfd_send_signal)) {
+        ($op, $sig) = (SYS_pidfd_open(), SYS_pidfd_send_signal());
+    } else {
+        require Config;
+        my $arch = $Config::Config{archname};
+        my $ptrsize = $Config::Config{ptrsize};
+        ($op, $sig) = pidfd_x86_fallback($^O, $arch, $ptrsize);
+        fail("manual lifecycle requires Linux pidfd syscall definitions (Perl ABI $arch)")
+            unless defined($op) && defined($sig);
+        # If a partial header loaded successfully, refuse inconsistent values.
+        fail('pidfd syscall definitions disagree with the verified x86 ABI')
+            if $ok && ((defined(&SYS_pidfd_open) && SYS_pidfd_open() != $op)
+                || (defined(&SYS_pidfd_send_signal) && SYS_pidfd_send_signal() != $sig));
+    }
+    fail('invalid pidfd syscall definitions') unless defined($op) && defined($sig)
+        && $op =~ /\A[1-9][0-9]*\z/ && $sig =~ /\A[1-9][0-9]*\z/ && $op != $sig;
+    # Probe only this process, without delivering a signal. No PID-based fallback.
+    my $fd = syscall(0+$op, 0+$$, 0);
+    fail("manual lifecycle pidfd_open self-test failed: $!") if $fd < 0;
+    my $rc = syscall(0+$sig, 0+$fd, 0, 0, 0);
+    my $err = "$!";
+    my $closed = POSIX::close(0+$fd);
+    fail("manual lifecycle pidfd_send_signal self-test failed: $err") if $rc != 0;
+    fail("manual lifecycle pidfd self-test close failed: $!") unless defined($closed) && $closed == 0;
+    $verified = [0+$op, 0+$sig];
+    return @$verified;
 }
 
 sub pidfd_open {
     my ($pid) = @_;
     my ($op) = pidfd_numbers();
-    my $fd = syscall($op, 0+$pid, 0);
+    my $fd = syscall(0+$op, 0+$pid, 0);
     fail("pidfd_open failed: $!") if $fd<0;
     open my $h, '<&=', $fd or fail("pidfd handle: $!");
     fcntl($h, F_SETFD, FD_CLOEXEC) or fail('pidfd close-on-exec');
@@ -3872,7 +3906,7 @@ sub manual_stop {
         fail('manual identity changed before signal'.($err?' (contract rejected)':''));
     }
     my (undef, $sig) = pidfd_numbers();
-    my $rc = syscall($sig, fileno($h), 15, 0, 0);
+    my $rc = syscall(0+$sig, 0+fileno($h), 15, 0, 0);
     if ($rc<0) {
         my $err = "$!";
         if ($sel->can_read(.25)) {
@@ -9331,7 +9365,7 @@ sub compatibility_check {
 
 sub usage {
     print <<'HELP';
-DXSpider Manager 2.0-rc21 — interactive install, update, backup and restore
+DXSpider Manager 2.0-rc22 — interactive install, update, backup and restore
   perl dxspider-manager.pl            Production menu; root and terminal required
   perl dxspider-manager.pl --preview  Preparation only (no service actions)
   perl dxspider-manager.pl --live     Explicit production mode (compatibility)
