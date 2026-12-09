@@ -25,7 +25,7 @@
 # Optional: --startup-timeout=N (seconds per readiness phase; default 120).
 #
 # DXSpider copyright: Dirk Koopman G1TLH.
-# DXSpider Manager: Kin EA3CV - version 2.0-rc28 - 2026-12-05.
+# DXSpider Manager: Kin EA3CV - version 2.0-rc29 - 2026-12-09.
 #
 
 
@@ -48,7 +48,7 @@ use POSIX qw(WNOHANG setsid);
 use Time::HiRes qw(sleep clock_gettime CLOCK_MONOTONIC alarm);
 use Errno qw(ENOENT);
 
-use constant VERSION => '2.0-rc28';
+use constant VERSION => '2.0-rc29';
 
 my $live_requested = 0;
 my $preview_requested = 0;
@@ -798,7 +798,8 @@ sub ui_confirm_identity {
 }
 
 sub validate_root {
-    my ($p, $missing, $approved) = @_;
+    my ($p, $missing, $approved, $operation) = @_;
+    $operation //= '';
     path_check($p);
     my $parent = dirname($p);
     fail('noncanonical parent') unless (realpath($parent)//'') eq $parent;
@@ -806,9 +807,13 @@ sub validate_root {
     fail('installation symlink or noncanonical') if -l $p || (exists_path($p)
         && (realpath($p)//'') ne $p);
     fail('installation missing') if !$missing && !-d $p;
+    my $restricted = replacement_boundary($p);
+    if ($restricted && $operation ne 'backup' && $operation ne 'backup-recovery') {
+        fail("installation cannot be atomically replaced: $p is a mount point or differs from parent filesystem $parent; BACKUP only");
+    }
     ($owner, $group) = (undef, undef);
+
     if (-d $p) {
-        fail('filesystem mismatch') unless (stat($p))[0] == (stat($parent))[0];
         fail('missing real cluster.pl') unless -f "$p/perl/cluster.pl" && !-l "$p/perl"
             && !-l "$p/perl/cluster.pl";
         my @s = stat("$p/perl/cluster.pl");
@@ -825,7 +830,15 @@ sub validate_root {
         $saved = protected_json($journal_path);
         fail('journal installation mismatch') unless ($saved->{root}//'') eq $p;
     }
+    if ($restricted) {
+        if ($operation eq 'backup-recovery') {
+            require_interrupted_backup($saved, $p);
+        } elsif ($saved && ($saved->{operation}//'') ne 'backup') {
+            fail('mounted installation has a non-backup transaction; manual review required');
+        }
+    }
     if ($approved) {
+
         ($owner, $group) = @$approved;
         if ($saved) {
             fail('existing transaction uses a different account; resolve or archive it before changing ownership')
@@ -844,15 +857,42 @@ sub validate_root {
     return $p;
 }
 
-sub no_mounts {
-    my ($p) = @_;
+sub mount_paths {
+    my @paths;
+
     for my $line (split /\n/, read_file('/proc/self/mountinfo')) {
         my @a = split / /, $line;
         next unless @a>5;
         my $m = $a[4];
         $m =~ s/\\([0-7]{3})/chr(oct($1))/ge;
-        fail("mount within installation: $m") if under($m, $p)
+        push @paths, $m;
+
     }
+    return @paths;
+}
+sub no_mounts {
+    my ($p, $allow_root) = @_;
+    for my $m (mount_paths()) {
+        next if $allow_root && $m eq $p;
+        fail("mount within installation: $m") if under($m, $p);
+    }
+}
+sub replacement_boundary {
+    my ($p) = @_;
+    return 0 unless -d $p;
+    my @source = stat($p);
+    my @parent = stat(dirname($p));
+    fail("cannot stat installation or parent: $p") unless @source && @parent;
+    return 1 if $source[0] != $parent[0];
+    return scalar grep {$_ eq $p} mount_paths();
+}
+sub require_interrupted_backup {
+    my ($saved, $p) = @_;
+    fail('mounted installation: only recovery of an interrupted BACKUP is supported')
+        unless ref($saved) eq 'HASH' && ($saved->{operation}//'') eq 'backup'
+        && ($saved->{root}//'') eq $p && ($saved->{state}//'') =~
+            /\A(?:STOPPING|QUIESCENT|BACKING_UP|STARTING|VERIFIED|ROLLING_BACK|RECOVERY_REQUIRED)\z/
+        && same($saved->{old_id},$saved->{new_id}) && same(ident($p),$saved->{old_id});
 }
 
 sub acquire {
@@ -1092,7 +1132,8 @@ sub capacity_margin {
 }
 
 sub available_capacity {
-    my $path = dirname($root);
+    my ($path) = @_;
+    $path //= dirname($root);
     my @d = split /\s+/, (split /\n/, capture('df', '-PB1', $path))[-1];
     my @i = split /\s+/, (split /\n/, capture('df', '-Pi', $path))[-1];
     fail('df result invalid') unless ($d[3]//'') =~ /^\d+$/ && ($i[1]//'') =~ /^\d+$/ && ($i[3]//'') =~ /^\d+$/;
@@ -1111,8 +1152,8 @@ sub capacity_fits {
 }
 
 sub capacity_check {
-    my ($need, $in, $strict) = @_;
-    my ($free, $free_n) = available_capacity();
+    my ($need, $in, $strict, $path) = @_;
+    my ($free, $free_n) = available_capacity($path);
     print "CAPACITY bytes=$free required=$need inodes=", ($free_n // 'dynamic-btrfs'),
         " required=$in strict=", ($strict?1:0), "\n";
     fail('insufficient bytes or inodes') unless capacity_fits($free,$free_n,$need,$in);
@@ -1772,25 +1813,26 @@ sub manifest {
 # The user-owned wrapper keeps the exact backup tree private without changing
 # its metadata. Only a protected journal can register a restore point.
 sub sysop_backup_base {
+    my ($standalone) = @_;
     my @pw = getpwuid($owner);
     fail('backup requires a known installation account') unless @pw;
-    return validate_backup_home($pw[7]);
+    return validate_backup_home($pw[7], $standalone);
 }
 
 sub validate_backup_home {
-    my ($home) = @_;
+    my ($home, $standalone) = @_;
     fail('unsafe backup HOME') unless defined($home) && $home =~ m{^/} && $home ne '/'
         && (realpath($home)//'') eq $home && (stat($home))[4] == $owner;
     my $base = "$home/backups";
     fail('backup destination overlaps installation') if under($base,$root) || under($root,$base);
     my $check = exists_path($base)?$base:$home;
-    fail('backup HOME must be on the installation filesystem') unless (stat($check))[0] == (stat($root))[0];
+    fail('backup HOME must be on the installation filesystem') unless $standalone || (stat($check))[0] == (stat($root))[0];
     if (exists_path($base)) {
         my @st = lstat($base);
         fail('unsafe backup directory (requires owner, group and mode 0700)')
             unless @st && S_ISDIR($st[2]) && $st[4] == $owner && $st[5] == $group
                 && ($st[2]&0777) == 0700 && (realpath($base)//'') eq $base;
-        no_mounts($base);
+        no_mounts($base,$standalone);
     }
     return $base;
 }
@@ -2182,18 +2224,18 @@ sub zip_extract_point {
     return manifest($dest,'.');
 }
 sub external_backup_zip {
-    my ($base,$name)=@_;
-    return owner_file_call(sub {external_backup_zip($base,$name)},1) if !$fs_child && $owner;
+    my ($base,$name,$standalone)=@_;
+    return owner_file_call(sub {external_backup_zip($base,$name,$standalone)},1) if !$fs_child && $owner;
     zip_require(); fail('invalid backup ZIP name') unless manager_zip_name($name);
-    fail('backup base changed') unless sysop_backup_base() eq $base;
+    fail('backup base changed') unless sysop_backup_base($standalone) eq $base;
     unless(exists_path($base)) {
         mkdir($base,0700) or fail("mkdir backup base: $!");
         chown($owner,$group,$base)==1 or fail('backup base owner') if $>==0;
         chmod(0700,$base) or fail('backup base mode'); sync_dir(dirname($base));
     }
-    fail('backup base changed') unless sysop_backup_base() eq $base;
+    fail('backup base changed') unless sysop_backup_base($standalone) eq $base;
     my $base_id=ident($base); my $source_id=ident($root);
-    no_mounts($root);
+    no_mounts($root,$standalone);
     # Audit the filtered tree, not the excluded logs; do not read a full
     # additional uncompressed archive solely for this safety check.
     walk("$root/.",sub {},(stat($root))[0],undef,backup_prune($root));
@@ -2204,7 +2246,7 @@ sub external_backup_zip {
         payload_sha=>$measured->{sha},portable_sha=>$portable->{sha}};
     zip_manifest_valid($m); my $raw=$json->encode($m)."\n";
     my $budget=zip_compressed_budget($measured->{compressed});
-    my ($mb,$mn)=capacity_margin($budget,2);capacity_check($budget+$mb,2+$mn,1);
+    my ($mb,$mn)=capacity_margin($budget,2);capacity_check($budget+$mb,2+$mn,1,$standalone?$base:undef);
     my $dest="$base/$name"; my $stage="$dest.partial";
     fail('backup ZIP destination occupied') if exists_path($dest)||exists_path($stage);
     sysopen my $fh,$stage,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600 or fail("create partial ZIP: $!");
@@ -2220,19 +2262,24 @@ sub external_backup_zip {
         my $written=zip_source_stream($root,0,sub {$z->print($_[0]) or fail('ZIP payload write');
             my $position=(stat($fh))[7]; fail('ZIP exceeded measured capacity bound') if $position>$budget;
             if($position-$last_check>=32*1048576) {
-                capacity_check($budget-$position+$mb,$mn,1); $last_check=$position;
+                capacity_check($budget-$position+$mb,$mn,1,$standalone?$base:undef); $last_check=$position;
             }
         });
         fail('backup source changed during ZIP creation') unless $written->{sha} eq $m->{payload_sha} && $written->{bytes}==$m->{tar_bytes};
         $z->close or fail('ZIP close'); $fh->flush or fail('ZIP flush');
         fail('ZIP exceeded measured capacity bound') if (stat($fh))[7]>$budget;
-        capacity_check($mb,$mn,1);
+        capacity_check($mb,$mn,1,$standalone?$base:undef);
         $fh->sync or fail('ZIP sync'); close $fh or fail('ZIP close file');
         my $p={path=>$stage,sha=>$m->{payload_sha},meta_sha=>sha256_hex($raw)};
         zip_verify_point($p,undef,1);
         fail('backup source identity changed') unless same(ident($root),$source_id);
         fail('backup source changed after archive') unless manifest($root,':backup','.') eq $m->{payload_sha};
         fail('backup base identity changed') unless same(ident($base),$base_id);
+        if ($standalone) {
+            no_mounts($root,1);
+            fail('backup base changed') unless sysop_backup_base(1) eq $base;
+        }
+
         # Atomic publication in the private owner-controlled directory.
         move_tree($stage,$dest);
         1;
@@ -2423,12 +2470,12 @@ sub copy_persistent {
 # non-root worker, verify contents/metadata apart from the explicitly approved
 # UID/GID mapping, then apply a non-widening permission policy to the candidate.
 sub normalization_audit {
-    my ($tree, $strict) = @_;
+    my ($tree, $strict, $allow_root_mount) = @_;
     if (!$fs_child && $owner) {
-        return owner_file_call(sub {normalization_audit($tree, $strict)}, 1);
+        return owner_file_call(sub {normalization_audit($tree, $strict, $allow_root_mount)}, 1);
     }
     my $vanished = 0;
-    no_mounts($tree);
+    no_mounts($tree,$allow_root_mount);
     my (%counts, %modes, @bad, @blocked);
     my $total = 0;
     my $not_preservable = 0;
@@ -2473,13 +2520,13 @@ sub normalization_audit {
 }
 
 sub normalization_preflight {
-    my ($tree, $additional_backup, $strict) = @_;
+    my ($tree, $additional_backup, $strict, $allow_root_mount) = @_;
     if (!$owner) {
         my $reason = '';
         fail("root-run normalization requires a root-only target group ($reason)")
             unless private_sysop_group($tree, 0, $group, \$reason, 1);
     }
-    my $audit = normalization_audit($tree, $strict);
+    my $audit = normalization_audit($tree, $strict, $allow_root_mount);
     fail('normalization blocked; review ownership and access audit in log') if $audit->{blocked};
     fail('exact additional backup cannot be preserved by non-root worker; save required data separately or cancel')
         if $additional_backup && $audit->{not_preservable};
@@ -5394,7 +5441,7 @@ sub discard_interrupted_zip_part {
     my $p=$j->{backup_path}//'';
     return unless length($p);
     my $ok=eval {
-        my $base=sysop_backup_base();
+        my $base=sysop_backup_base(($j->{operation}//'') eq 'backup');
         fail('invalid interrupted ZIP destination') unless dirname($p) eq $base && manager_zip_name(basename($p));
         owner_file_call(sub {
             my $part="$p.partial";
@@ -5411,6 +5458,7 @@ sub discard_interrupted_zip_part {
 }
 sub recover_tx {
     fail('production recovery disabled') unless $fixture || LIVE_ENABLED;
+    require_interrupted_backup($j,$root) if replacement_boundary($root);
     my $state = $j->{state};
     my $tw = tree_work();
     if ($state eq 'COMMITTED') {
@@ -5430,7 +5478,21 @@ sub recover_tx {
     }
     fail('unknown journal state')
         unless $state =~  /\A(?:STOPPING|QUIESCENT|COPYING|BACKING_UP|PREPARED|ACTIVATING|STARTING|VERIFIED|ROLLING_BACK|RECOVERY_REQUIRED)\z/;
+    if (($j->{operation}//'') eq 'backup') {
+        fail('backup recovery: installation identity changed')
+            unless same(ident($root),$j->{old_id}) && same($j->{old_id},$j->{new_id});
+        fail('backup recovery: unexpected replacement trees')
+            if grep {exists_path("$tw/$_")} qw(old candidate failed);
+        fail('missing initial service policy') unless ref($j->{services}) eq 'HASH';
+        checkpoint('ROLLING_BACK');
+        discard_interrupted_zip_part();
+        restore_policy('initial');
+        checkpoint('ROLLED_BACK');
+        print "ROLLED_BACK; original service state restored; any published ZIP retained\n";
+        return;
+    }
     if (!-d $root) {
+
         fail('original tree identity unavailable') unless same(ident("$tw/old"), $j->{old_id});
         fail('missing real cluster.pl in original tree') unless -f "$tw/old/perl/cluster.pl"
             && !-l "$tw/old/perl" && !-l "$tw/old/perl/cluster.pl";
@@ -7535,10 +7597,17 @@ sub restore_prepare_zip {
 sub backup_transaction {
     my ($services,$probes)=@_;
     fail('backup requires live confirmation') unless LIVE_ENABLED;
-    acquire(1); rollover_workspace(); configure_tmp();
-    tools_check();zip_require(); no_mounts($root); normalization_preflight($root,1);
+    acquire(1);
+    if (replacement_boundary($root) && exists_path("$work/journal.json")) {
+        load_journal();
+        fail('mounted installation has a non-backup transaction; manual review required')
+            unless ($j->{operation}//'') eq 'backup';
+    }
+    rollover_workspace(); configure_tmp();
+
+    tools_check();zip_require(); no_mounts($root,1); normalization_preflight($root,1,0,1);
     my $v=zip_revision($root); $branch=valid_branch($v->{branch})?$v->{branch}:'mojo';
-    my $base=sysop_backup_base(); my $name=backup_zip_name($v);
+    my $base=sysop_backup_base(1); my $name=backup_zip_name($v);
     $j={version=>1,operation=>'backup',root=>$root,fixture=>$fixture?1:0,systemd_fixture=>$systemd_fixture?1:0,
         branch=>$branch,head=>$v->{head},old_id=>ident($root),new_id=>ident($root),backup=>0,reserve=>$reserve,
         owner=>$owner,group=>$group,backup_path=>"$base/$name",backup_format=>'zip-pax-v1'};
@@ -7555,9 +7624,9 @@ sub backup_transaction {
         }
         quiescent();
         fail('active installation changed before backup') unless same(ident($root),$j->{old_id});
-        normalization_preflight($root,1,1);checkpoint('QUIESCENT');
+        normalization_preflight($root,1,1,1);checkpoint('QUIESCENT');
         checkpoint('BACKING_UP');ui_event('Measuring, creating and verifying compressed backup');
-        my $z=external_backup_zip($base,$name);
+        my $z=external_backup_zip($base,$name,1);
         @{$j}{qw(backup_sha backup_meta_sha backup_created backup_bytes)}=@{$z}{qw(sha meta_sha created bytes)};
         checkpoint('BACKING_UP');quiescent();
         fail('active installation changed during backup') unless same(ident($root),$j->{old_id});
@@ -7582,9 +7651,12 @@ sub ui_backup {
     ui_section('BACKUP SETTINGS');
     return 1 unless update_dependencies(1);
     my ($ok,$details)=ui_step('Checking backup access and tools',sub {
-        tools_check();zip_require();normalization_preflight($root,1);no_mounts($root);
-        my $base=sysop_backup_base();my $b=backup_sizes($root,0);my ($free,$in)=available_capacity();
-        my ($mb,$mn)=capacity_margin(0,0);capacity_check($mb+1048576,$mn+2,0);
+        tools_check();zip_require();normalization_preflight($root,1,0,1);no_mounts($root,1);
+                my $base=sysop_backup_base(1);my $b=backup_sizes($root,0);
+        my $capacity_path=exists_path($base)?$base:dirname($base);
+        my ($free,$in)=available_capacity($capacity_path);
+
+        my ($mb,$mn)=capacity_margin(0,0);capacity_check($mb+1048576,$mn+2,0,$capacity_path);
         return {base=>$base,estimate=>$b->{bytes},free=>$free,version=>zip_revision($root)};
     });return 1 unless $ok;
     print '  Installation: ',ui_safe($root),"\n  Version/build: ",ui_safe($details->{version}{describe}),
@@ -7647,6 +7719,9 @@ sub ui_reconciliation {
 
 sub ui_restore {
     my ($w, $previous) = ui_journal();
+    my $backup_recovery_only = replacement_boundary($root);
+    require_interrupted_backup($previous,$root) if $backup_recovery_only;
+
     if ($previous && ($previous->{reconciliation}{status}//'') eq 'REVIEW_REQUIRED'
         && $previous->{state} eq 'ROLLED_BACK') {
         return 1 unless ui_reconciliation($previous);
@@ -7663,6 +7738,7 @@ sub ui_restore {
         my ($ok) = ui_step('Recovering interrupted transaction', sub {
             acquire(0);
             load_journal();
+            require_interrupted_backup($j,$root) if $backup_recovery_only;
             fail('transaction changed since selection')
                 unless ($j->{sequence}//0) == ($previous->{sequence}//0) && same($j->{old_id},
                 $previous->{old_id}) && same($j->{new_id}, $previous->{new_id});
@@ -9474,7 +9550,9 @@ sub interactive {
             } else {
                 my $identity = identity_stat("$selected/perl/cluster.pl", 0);
                 return ui_finish(0) if $identity && !ui_check_home_layout($selected, $identity->[0]);
-                $root = validate_root($selected, 1);
+                $root = validate_root($selected, 1, undef,
+                    $action eq 'backup'?'backup':$action eq 'restore'?'backup-recovery':'');
+
             }
             if ($action eq 'restore') {
                 $result = ui_restore();
@@ -9648,7 +9726,7 @@ sub compatibility_check {
 
 sub usage {
     print <<'HELP';
-DXSpider Manager 2.0-rc28 — interactive install, update, backup and restore
+DXSpider Manager 2.0-rc29 — interactive install, update, backup and restore
   perl dxspider-manager.pl            Production menu; root and terminal required
   perl dxspider-manager.pl --preview  Preparation only (no service actions)
   perl dxspider-manager.pl --live     Explicit production mode (compatibility)
