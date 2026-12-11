@@ -25,7 +25,7 @@
 # Optional: --startup-timeout=N (seconds per readiness phase; default 120).
 #
 # DXSpider copyright: Dirk Koopman G1TLH.
-# DXSpider Manager: Kin EA3CV - version 2.0-rc29 - 2026-12-09.
+# DXSpider Manager: Kin EA3CV - version 2.0-rc29.1 - 2026-12-11.
 #
 
 
@@ -48,7 +48,7 @@ use POSIX qw(WNOHANG setsid);
 use Time::HiRes qw(sleep clock_gettime CLOCK_MONOTONIC alarm);
 use Errno qw(ENOENT);
 
-use constant VERSION => '2.0-rc29';
+use constant VERSION => '2.0-rc29.1';
 
 my $live_requested = 0;
 my $preview_requested = 0;
@@ -1095,9 +1095,35 @@ sub inventory_sizes {
 # The backup retains the directory entries and metadata but never their contents.
 # The candidate and rollback manifests use the full, unfiltered tree.
 
+sub mounted_lost_found {
+    my ($r)=@_;
+    my @matches;
+    for my $line (split /\n/,read_file('/proc/self/mountinfo')) {
+        my ($left,$right)=split / - /,$line,2;
+        next unless defined $right;
+        my @a=split / /,$left; my ($type)=split / /,$right;
+        next unless @a>=6;
+        my $mount=$a[4]; $mount=~s/\\([0-7]{3})/chr(oct($1))/ge;
+        push @matches,[$a[3],$type] if $mount eq $r;
+    }
+    # Do not treat bind-mounted subdirectories, non-ext filesystems, or
+    # ambiguous stacked mounts as an ext filesystem root.
+    return 0 unless @matches==1 && $matches[0][0] eq '/'
+        && $matches[0][1] =~ /\Aext[234]\z/;
+
+    my @st=lstat("$r/lost+found");
+    return 0 unless @st && S_ISDIR($st[2]) && $st[4]==0 && $st[5]==0
+        && ($st[2]&07777)==0700 && $st[0]==(stat($r))[0];
+    return 1;
+}
+sub backup_reserved {
+    my ($r)=@_;
+    return () unless defined($root) && $r eq $root;
+    return mounted_lost_found($r)?('lost+found'):();
+}
 sub backup_prune {
     my ($r) = @_;
-    my %skip = map {("$r/./$_", 1)} @backup_empty;
+    my %skip = map {("$r/./$_", 1)} (@backup_empty, backup_reserved($r));
     return sub {
         exists $skip{$_[0]}
     };
@@ -1797,6 +1823,7 @@ sub manifest {
         }
     }
     my @filters = $filtered?('--anchored', map {"--exclude=./$_/*"} @backup_empty):();
+    push @filters, map {"--exclude=./$_"} backup_reserved($r) if $filtered;
     push @filters, '--anchored', '--exclude=local/DXVars.pm' if $without_dxvars;
     my @c = ('tar', '--format=pax', '--sort=name', '--numeric-owner', '--acls', '--xattrs',
         '--xattrs-include=*', '--selinux', @ownership,
@@ -1891,7 +1918,8 @@ sub zip_tar_command {
     return ('tar','--format=pax','--sort=name','--numeric-owner','--acls','--xattrs',
         '--xattrs-include=*','--selinux',($portable?('--owner=0','--group=0'):()),
         '--pax-option=exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime',
-        '--anchored',map({"--exclude=./$_/*"} @backup_empty),'-C',$r,'-cf','-','--','.');
+        '--anchored',map({"--exclude=./$_/*"} @backup_empty),
+        map({"--exclude=./$_"} backup_reserved($r)),'-C',$r,'-cf','-','--','.');
 }
 sub zip_source_stream {
     my ($r,$portable,$sink) = @_;
@@ -1957,6 +1985,12 @@ sub zip_manifest_valid {
         && ($v->{describe}//'') =~ /\A(?:\d+(?:\.\d+)*-\d+-g[0-9a-f]+|unavailable)\z/;
     fail('invalid ZIP exclusions') unless ref($m->{excluded_contents}) eq 'ARRAY'
         && $json->encode($m->{excluded_contents}) eq $json->encode(\@backup_empty);
+    if (exists $m->{excluded_root_entries}) {
+        my $entries=$m->{excluded_root_entries};
+        fail('invalid ZIP reserved root exclusions') unless ref($entries) eq 'ARRAY'
+            && @$entries==1 && defined($entries->[0]) && !ref($entries->[0])
+            && $entries->[0] eq 'lost+found';
+    }
     return $m;
 }
 sub zip_revision {
@@ -2120,6 +2154,9 @@ sub zip_scan_payload {
             fail('excluded backup directory contains payload') if index($path,"$excluded/")==0;
             fail('excluded backup entry is not a directory') if $path eq $excluded && $type ne '5';
         }
+        for my $excluded (@{$m->{excluded_root_entries}//[]}) {
+            fail('excluded filesystem entry present in ZIP') if $path eq $excluded || index($path,"$excluded/")==0;
+        }
         if($type eq '1') {
             my $link=pax_path($pax && exists($pax->{linkpath})?$pax->{linkpath}:pax_tar_text(substr($h,157,100)));
             fail('tar hardlink target is not an earlier regular file') unless ($seen{$link}//'') eq 'file';
@@ -2244,6 +2281,8 @@ sub external_backup_zip {
     my $m={format=>'DXSpider Manager ZIP/PAX',schema=>1,created=>time,source_uid=>$owner,source_gid=>$group,
         revision=>zip_revision($root),excluded_contents=>[ @backup_empty ],tar_bytes=>$measured->{bytes},
         payload_sha=>$measured->{sha},portable_sha=>$portable->{sha}};
+    my @reserved=backup_reserved($root);
+    $m->{excluded_root_entries}=\@reserved if @reserved;
     zip_manifest_valid($m); my $raw=$json->encode($m)."\n";
     my $budget=zip_compressed_budget($measured->{compressed});
     my ($mb,$mn)=capacity_margin($budget,2);capacity_check($budget+$mb,2+$mn,1,$standalone?$base:undef);
@@ -2482,8 +2521,10 @@ sub normalization_audit {
     my %groups = map {$_ => 1} split /\s+/, $);
     my $dev = (stat($tree))[0];
     my %links;
+    my %reserved=map {("$tree/$_",1)} ($allow_root_mount ? backup_reserved($tree):());
     walk($tree, sub {
         my ($path, $st) = @_;
+        return if $reserved{$path};
         if (!$strict && !exists_path($path)) { ++$vanished; return; }
         ++$total;
         ++$counts{"$st->[4]:$st->[5]"};
@@ -2504,7 +2545,7 @@ sub normalization_audit {
             $links{$key}[0]++;
             $links{$key}[1] = $st->[3];
         }
-    }, $dev, $strict ? undef : \$vanished);
+    }, $dev, $strict ? undef : \$vanished, keys(%reserved) ? sub {$reserved{$_[0]}} : undef);
     if (grep {$_->[0] != $_->[1]} values %links) {
         if ($strict || !$vanished) { push @blocked, 'hardlink outside installation'; }
         else { print "NOTICE: transient entries; hardlinks will be checked again after stop.\n"; }
@@ -7649,7 +7690,8 @@ sub ui_backup {
         && (($existing->{state}//'') !~ /\A(?:PLANNED|STAGED|COMMITTED|ROLLED_BACK)\z/
             || ($existing->{reconciliation}{status}//'') eq 'REVIEW_REQUIRED');
     ui_section('BACKUP SETTINGS');
-    return 1 unless update_dependencies(1);
+    # BACKUP does not install or update DXSpider. Check actual requirements before stopping services.
+    print "  Checking backup requirements only; no runtime package installation.\n";
     my ($ok,$details)=ui_step('Checking backup access and tools',sub {
         tools_check();zip_require();normalization_preflight($root,1,0,1);no_mounts($root,1);
                 my $base=sysop_backup_base(1);my $b=backup_sizes($root,0);
@@ -7663,6 +7705,7 @@ sub ui_backup {
         "\n  Backup directory: ",ui_safe($details->{base}),"\n  Uncompressed estimate: ",ui_gib($details->{estimate}),
         "\n  Available: ",ui_gib($details->{free}),"\n";
     print "  ZIP is streamed directly; exact compressed capacity is checked after services stop.\n  Historical log contents are excluded; original installation is not replaced.\n";
+    print "  Filesystem lost+found is excluded from the ZIP and is not modified.\n" if mounted_lost_found($root);
     my ($sok,$services)=ui_step('Detecting running services',sub {ui_services()});return 1 unless $sok;
     ui_service_table($services);return 1 if @{$services->{block}};
     if (!LIVE_ENABLED) { $ui_outcome='preview'; return 0; }
@@ -9726,7 +9769,7 @@ sub compatibility_check {
 
 sub usage {
     print <<'HELP';
-DXSpider Manager 2.0-rc29 — interactive install, update, backup and restore
+DXSpider Manager 2.0-rc29.1 — interactive install, update, backup and restore
   perl dxspider-manager.pl            Production menu; root and terminal required
   perl dxspider-manager.pl --preview  Preparation only (no service actions)
   perl dxspider-manager.pl --live     Explicit production mode (compatibility)
