@@ -25,7 +25,7 @@
 # Optional: --startup-timeout=N (seconds per readiness phase; default 120).
 #
 # DXSpider copyright: Dirk Koopman G1TLH.
-# DXSpider Manager: Kin EA3CV - version 2.0-rc30 - 2026-12-15.
+# DXSpider Manager: Kin EA3CV - version 2.0-rc32 - 2026-12-15.
 #
 
 
@@ -48,7 +48,7 @@ use POSIX qw(WNOHANG setsid);
 use Time::HiRes qw(sleep clock_gettime CLOCK_MONOTONIC alarm);
 use Errno qw(ENOENT);
 
-use constant VERSION => '2.0-rc30';
+use constant VERSION => '2.0-rc32';
 
 my $live_requested = 0;
 my $preview_requested = 0;
@@ -1839,6 +1839,266 @@ sub manifest {
 
 # The user-owned wrapper keeps the exact backup tree private without changing
 # its metadata. Only a protected journal can register a restore point.
+# Standalone BACKUP only. No source owner/group normalization and no
+# unprivileged source traversal. The archive is private to root because it may
+# contain files that the installation account could not previously read.
+our ($root_backup_verify_path, $root_backup_source_dir);
+
+sub root_backup_fd_path {
+    my ($h)=@_;
+    fail('closed backup directory handle') unless defined fileno($h);
+    return "/proc/$$/fd/".fileno($h);
+}
+sub root_backup_dir_id {
+    my ($h)=@_; my @st=stat($h);
+    fail('invalid backup directory handle') unless @st && S_ISDIR($st[2]);
+    return "$st[0]:$st[1]";
+}
+# Walk from an already opened parent rather than following a mutable path
+# through the installation account's HOME. No path component may be a symlink.
+sub root_backup_open_dir {
+    my ($p)=@_;
+    path_check($p) unless $p eq '/';
+    sysopen my $h,'/',O_RDONLY|O_DIRECTORY|O_NOFOLLOW or fail("open /: $!");
+    for my $part (grep {length} split m{/},$p) {
+        sysopen my $next,root_backup_fd_path($h)."/$part",O_RDONLY|O_DIRECTORY|O_NOFOLLOW
+            or fail("unsafe or unavailable backup directory $p: $!");
+        $h=$next;
+    }
+    return $h;
+}
+sub root_backup_dir_sync {
+    my ($h)=@_; $h->sync or fail("sync backup directory: $!");
+}
+sub root_backup_destination {
+    my ($base)=@_;
+    fail('standalone BACKUP requires root') unless $>==0 && !$fs_child;
+    fail('backup destination changed') unless sysop_backup_base(1) eq $base;
+    my $path=exists_path($base)?$base:dirname($base);
+    my $h=root_backup_open_dir($path);
+    fail("backup destination is not writable: $path") unless -w root_backup_fd_path($h);
+    my ($mb,$mn)=capacity_margin(0,0);
+    capacity_check($mb+1048576,$mn+3,0,root_backup_fd_path($h));
+    return $h;
+}
+sub root_backup_tools_check {
+    fail('standalone BACKUP requires root') unless $>==0 && !$fs_child;
+    for my $t (qw(tar df stat timeout git sync)) {
+        fail("missing tool $t") unless find_tool($t);
+    }
+    fail('runuser missing') if $owner && !find_tool('runuser');
+    fail('GNU tar required') unless capture('tar','--version') =~ /GNU tar/;
+    zip_require();
+}
+sub root_backup_inventory {
+    my ($tree,$strict)=@_;
+    fail('standalone BACKUP requires root') unless $>==0 && !$fs_child;
+    no_mounts($tree,1);
+    my $h=root_backup_open_dir($tree);
+    my $prefix=root_backup_fd_path($h);
+    my %skip=map {("$prefix/./$_",1)} (@backup_empty,backup_reserved($tree));
+    my %reserved=map {("$prefix/./$_",1)} backup_reserved($tree);
+    my ($bytes,$count,$vanished)=(0,0,0); my %seen;
+    # The archive reader supports ordinary files, directories and links.
+    # Keep existing special-file and privileged-mode policy.
+    walk("$prefix/.",sub {
+        my ($p,$s)=@_; return if $reserved{$p};
+        my $key="$s->[0]:$s->[1]";
+        if (!$seen{$key}++) {++$count;$bytes+=entry_bytes($s);}
+        fail('backup contains privileged regular file mode') if S_ISREG($s->[2]) && ($s->[2]&06000);
+    },(stat($h))[0],$strict?undef:\$vanished,sub {$skip{$_[0]}});
+    fail('installation changed during inventory') unless same(ident($tree),root_backup_dir_id($h));
+    print "BACKUP inventory uid=0 entries=$count bytes=$bytes; original metadata preserved\n";
+    print "NOTICE: $vanished transient entries; recheck after stopping writers.\n" if $vanished;
+    return {bytes=>$bytes,inodes=>$count};
+}
+sub root_backup_stage_leaf {
+    my ($name)=@_;
+    fail('invalid standalone ZIP name') unless manager_zip_name($name);
+    return ".$name.work";
+}
+# Only this new directory and archive are private. The existing destination is
+# never chowned or chmodded. Create/verify the writable destination BEFORE any
+# service is stopped, then retain the directory descriptors for the operation.
+sub root_backup_prepare {
+    my ($base,$name)=@_;
+    fail('missing standalone BACKUP journal') unless $j && ($j->{operation}//'') eq 'backup'
+        && ($j->{root_backup}//0)==1 && ($j->{backup_path}//'') eq "$base/$name"
+        && $j->{state} eq 'PLANNED';
+    my $pre=root_backup_destination($base);
+    if (!exists_path($base)) {
+        # Preserve the historical default directory ownership when possible,
+        # so UPDATE can still create an optional backup there. Only creation
+        # of a missing directory can use the installation account; archive
+        # reading, verification and publication remain root-only. Failure of
+        # the optional unprivileged mkdir is not a BACKUP access restriction.
+        if ($owner) {
+            eval {owner_file_call(sub {
+                mkdir($base,0700) or fail("create backup directory: $!");
+                chown(-1,$group,$base)==1 or fail('set group of new backup directory');
+                chmod(0700,$base)==1 or fail('set mode of new backup directory');
+                sync_dir(dirname($base));return 1;
+            },1);};
+        }
+        if (!exists_path($base)) {
+            my $parent=root_backup_open_dir(dirname($base));
+            my $leaf=root_backup_fd_path($parent).'/'.basename($base);
+            mkdir($leaf,0700) or fail("create backup directory $base: $!");
+            root_backup_dir_sync($parent);
+        }
+    }
+    my $dir=root_backup_open_dir($base);
+    my $bpath=root_backup_fd_path($dir);
+    fail('backup destination changed before staging') unless same(ident($base),root_backup_dir_id($dir));
+    fail('backup ZIP destination already occupied') if exists_path("$bpath/$name");
+    my $leaf=root_backup_stage_leaf($name);
+    mkdir("$bpath/$leaf",0700) or fail("create private ZIP staging directory: $!");
+    sysopen my $stage,"$bpath/$leaf",O_RDONLY|O_DIRECTORY|O_NOFOLLOW
+        or fail("open ZIP staging directory: $!");
+    my @s=stat($stage);
+    fail('new ZIP staging directory is not private to root') unless @s && $s[4]==0 && ($s[2]&0777)==0700
+        && $s[0]==(stat($dir))[0] && same(ident("$bpath/$leaf"),root_backup_dir_id($stage));
+    root_backup_dir_sync($dir);
+    $j->{backup_base_id}=root_backup_dir_id($dir);
+    $j->{backup_stage_id}=root_backup_dir_id($stage);
+    checkpoint('PLANNED');
+    # Check actual create/sync support, not just access bits, before downtime.
+    my $part=root_backup_fd_path($stage)."/$name.partial";
+    sysopen my $file,$part,O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW,0600 or fail("create partial ZIP: $!");
+    my @f=stat($file);
+    fail('new ZIP staging file is not private to root') unless @f && S_ISREG($f[2]) && $f[3]==1 && $f[4]==0 && ($f[2]&0777)==0600;
+    $file->sync or fail('sync empty ZIP staging file');
+    root_backup_dir_sync($stage);
+    $j->{backup_stage_file_id}="$f[0]:$f[1]";
+    checkpoint('PLANNED');
+    return {dir=>$dir,stage=>$stage,file=>$file,base=>$base,name=>$name};
+}
+# Delete only the recorded root-private work directory's own archive member;
+# never delete or overwrite a published file or traverse another directory.
+sub root_backup_stage_cleanup {
+    return unless $j && ($j->{root_backup}//0)==1 && defined($j->{backup_stage_id}) && !$j->{backup_stage_cleaned};
+    my $path=$j->{backup_path}//''; my $base=dirname($path); my $name=basename($path);
+    fail('invalid root BACKUP journal destination') unless $base eq sysop_backup_base(1) && manager_zip_name($name);
+    my $dir=root_backup_open_dir($base); my $bp=root_backup_fd_path($dir);
+    fail('backup directory identity changed; private work retained') unless same(root_backup_dir_id($dir),$j->{backup_base_id});
+    my $leaf=root_backup_stage_leaf($name); my $sp="$bp/$leaf";
+    my @s=lstat($sp);
+    if (!@s) {fail("backup stage lstat: $!") unless $! == ENOENT; $j->{backup_stage_cleaned}=1;return 1;}
+    fail('backup staging directory identity changed; retained') unless S_ISDIR($s[2]) && $s[4]==0
+        && ($s[2]&0777)==0700 && same("$s[0]:$s[1]",$j->{backup_stage_id});
+    sysopen my $stage,$sp,O_RDONLY|O_DIRECTORY|O_NOFOLLOW or fail("open backup stage: $!");
+    fail('backup stage changed during open') unless same(root_backup_dir_id($stage),$j->{backup_stage_id});
+    my $part=root_backup_fd_path($stage)."/$name.partial";
+    my @f=lstat($part);
+    if (@f) {
+        fail('unexpected partial ZIP; retained') unless S_ISREG($f[2]) && $f[4]==0 && ($f[2]&0777)==0600
+            && ($f[3]==1 || $f[3]==2)
+            && (defined($j->{backup_stage_file_id})?same("$f[0]:$f[1]",$j->{backup_stage_file_id}):($f[7]==0 && $f[3]==1));
+        if ($f[3]==2) {
+            my @p=lstat("$bp/$name");
+            fail('partial ZIP has an unexpected hardlink; retained') unless @p && $p[0]==$f[0] && $p[1]==$f[1];
+        }
+        unlink($part) or fail("remove own partial ZIP: $!");
+        root_backup_dir_sync($stage);
+        print "Private ZIP staging file removed; published ZIP (if any) retained.\n";
+    } else {fail("partial ZIP lstat: $!") unless $! == ENOENT;}
+    fail('backup stage moved; retained') unless same(ident($sp),$j->{backup_stage_id});
+    rmdir($sp) or fail("remove empty backup staging directory: $!");
+    root_backup_dir_sync($dir);
+    $j->{backup_stage_cleaned}=1;
+    return 1;
+}
+sub root_backup_cleanup_warn {
+    my $ok=eval {root_backup_stage_cleanup();1};
+    print STDERR "WARNING: private ZIP staging cleanup not completed: $@" unless $ok;
+    return $ok;
+}
+# The private file never becomes visible under the final name until the full
+# archive and independent ZIP verification have passed. link() is no-replace.
+sub root_backup_zip {
+    my ($ctx)=@_;
+    fail('standalone archive must run as root') unless $>==0 && !$fs_child;
+    my ($dir,$stage,$fh,$base,$name)=@$ctx{qw(dir stage file base name)};
+    my $bp=root_backup_fd_path($dir); my $sp=root_backup_fd_path($stage);
+    my $part="$sp/$name.partial"; my $dest="$bp/$name";
+    fail('backup staging identity changed') unless same(root_backup_dir_id($dir),$j->{backup_base_id})
+        && same(root_backup_dir_id($stage),$j->{backup_stage_id});
+    my @f=stat($fh); my @l=lstat($part);
+    fail('backup staging file changed') unless @f && @l && $f[4]==0 && $f[3]==1 && $f[7]==0
+        && ($f[2]&0777)==0600 && same("$f[0]:$f[1]",$j->{backup_stage_file_id})
+        && $l[0]==$f[0] && $l[1]==$f[1];
+    my $source=root_backup_open_dir($root);
+    my $source_id=root_backup_dir_id($source);
+    fail('backup source identity changed') unless same($source_id,$j->{old_id}) && same(ident($root),$source_id);
+    local $ENV{TAR_OPTIONS}; delete $ENV{TAR_OPTIONS};
+    local $root_backup_source_dir=root_backup_fd_path($source);
+    local $root_backup_verify_path=$part;
+    root_backup_inventory($root,1);
+    my $measured=zip_measure_source($root);
+    my $portable=zip_source_stream($root,1);
+    my $m={format=>'DXSpider Manager ZIP/PAX',schema=>1,created=>time,source_uid=>$owner,source_gid=>$group,
+        revision=>zip_revision($root),excluded_contents=>[ @backup_empty ],tar_bytes=>$measured->{bytes},
+        payload_sha=>$measured->{sha},portable_sha=>$portable->{sha}};
+    my @reserved=backup_reserved($root);
+    $m->{excluded_root_entries}=\@reserved if @reserved;
+    zip_manifest_valid($m); my $raw=$json->encode($m)."\n";
+    my $budget=zip_compressed_budget($measured->{compressed});
+    my ($mb,$mn)=capacity_margin($budget,2);capacity_check($budget+$mb,2+$mn,1,$bp);
+    binmode $fh;
+    my $z=IO::Compress::Zip->new($fh,Name=>'manifest.json',Zip64=>1,Level=>6,AutoClose=>0);
+    unless($z) {no warnings 'once';fail('ZIP initialization: '.$IO::Compress::Zip::ZipError);}
+    $z->print($raw) or fail('ZIP manifest write');
+    $z->newStream(Name=>'spider.tar',Zip64=>1,Level=>6) or fail('ZIP payload stream');
+    inject('crash-backup-partial');
+    my $last=0;
+    my $written=zip_source_stream($root,0,sub {
+        $z->print($_[0]) or fail('ZIP payload write');
+        my $pos=(stat($fh))[7];fail('ZIP exceeded measured capacity bound') if $pos>$budget;
+        if($pos-$last>=32*1048576) {capacity_check($budget-$pos+$mb,$mn,1,$bp);$last=$pos;}
+    });
+    fail('backup source changed during ZIP creation') unless $written->{sha} eq $m->{payload_sha} && $written->{bytes}==$m->{tar_bytes};
+    $z->close or fail('ZIP close');$fh->flush or fail('ZIP flush');
+    my $bytes=(stat($fh))[7];fail('ZIP exceeded measured capacity bound') if $bytes>$budget;
+    capacity_check($mb,$mn,1,$bp);
+    $fh->sync or fail('ZIP sync');
+    my $point={path=>$part,sha=>$m->{payload_sha},meta_sha=>sha256_hex($raw)};
+    zip_verify_point($point,undef,1);
+    no_mounts($root,1);
+    fail('backup source changed after archive') unless same(ident($root),$source_id)
+        && zip_source_stream($root,0)->{sha} eq $m->{payload_sha};
+    fail('backup destination changed before publication') unless sysop_backup_base(1) eq $base
+        && same(ident($base),$j->{backup_base_id})
+        && same(ident("$bp/".root_backup_stage_leaf($name)),$j->{backup_stage_id});
+    fail('backup staging file changed before publication') unless same(join(':',(lstat($part))[0,1]),$j->{backup_stage_file_id});
+    fail('backup destination occupied') if exists_path($dest);
+    link($part,$dest) or fail("publish ZIP without overwrite: $!");
+    root_backup_dir_sync($dir);
+    inject('crash-backup-published');
+    fail('published ZIP identity mismatch') unless same(join(':',(lstat($dest))[0,1]),$j->{backup_stage_file_id});
+    root_backup_stage_cleanup();
+    my @d=lstat("$base/$name");
+    fail('published ZIP moved or modified') unless @d && same("$d[0]:$d[1]",$j->{backup_stage_file_id})
+        && $d[3]==1 && $d[4]==0 && ($d[2]&0777)==0600 && $d[7]==$bytes;
+    close $fh or fail('close verified ZIP file');
+    print "BACKUP ZIP verified and published as root, mode 0600.\n";
+    return {sha=>$m->{payload_sha},meta_sha=>sha256_hex($raw),bytes=>$bytes,created=>$m->{created},path=>"$base/$name"};
+}
+
+# Root-owned private archives can be listed/verified by the root supervisor.
+# For extraction the existing non-root worker receives only an already opened,
+# verified archive descriptor. It never needs permission on the backup folder.
+sub root_private_zip {
+    my ($p)=@_;
+    return 0 unless $>==0 && !$fs_child && defined($p) && $p =~ /\.zip\z/;
+    my @s=lstat($p);
+    return @s && S_ISREG($s[2]) && $s[4]==0 && ($s[2]&0777)==0600 && $s[3]==1
+        && (realpath($p)//'') eq $p;
+}
+sub zip_stat_key {
+    my ($s)=@_;
+    return join(':',@$s[0,1,2,3,4,5,7,9,10]);
+}
+
 sub sysop_backup_base {
     my ($standalone) = @_;
     my @pw = getpwuid($owner);
@@ -1848,6 +2108,17 @@ sub sysop_backup_base {
 
 sub validate_backup_home {
     my ($home, $standalone) = @_;
+    if ($standalone) {
+        fail('unsafe backup HOME') unless defined($home) && $home =~ m{^/} && $home ne '/'
+            && -d $home && (realpath($home)//'') eq $home;
+        my $base="$home/backups";
+        fail('backup destination overlaps installation') if under($base,$root) || under($root,$base);
+        if (exists_path($base)) {
+            fail('unsafe backup directory (not a real directory)') unless -d $base && !-l $base
+                && (realpath($base)//'') eq $base;
+        }
+        return $base;
+    }
     fail('unsafe backup HOME') unless defined($home) && $home =~ m{^/} && $home ne '/'
         && (realpath($home)//'') eq $home && (stat($home))[4] == $owner;
     my $base = "$home/backups";
@@ -1919,7 +2190,8 @@ sub zip_tar_command {
         '--xattrs-include=*','--selinux',($portable?('--owner=0','--group=0'):()),
         '--pax-option=exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime',
         '--anchored',map({"--exclude=./$_/*"} @backup_empty),
-        map({"--exclude=./$_"} backup_reserved($r)),'-C',$r,'-cf','-','--','.');
+        map({"--exclude=./$_"} backup_reserved($r)),(defined($root_backup_source_dir)?('--one-file-system'):()),
+        '-C',($root_backup_source_dir//$r),'-cf','-','--','.');
 }
 sub zip_source_stream {
     my ($r,$portable,$sink) = @_;
@@ -2000,12 +2272,29 @@ sub zip_revision {
         describe=>($v->{describe}//'') =~ /\A\d+(?:\.\d+)*-\d+-g[0-9a-f]+\z/ ? $v->{describe}:'unavailable'};
 }
 sub zip_open_archive {
-    my ($p)=@_;
+    my ($p,$opened,$expected)=@_;
     zip_require(1); path_check($p);
+    my $internal=$>==0 && !$fs_child && defined($root_backup_verify_path) && $p eq $root_backup_verify_path;
     fail('unsafe ZIP path') unless $p =~ /\.zip(?:\.partial)?\z/ && $p !~ /[\*?\[\]]/
-        && (realpath($p)//'') eq $p;
-    sysopen my $h,$p,O_RDONLY|O_NOFOLLOW|O_NONBLOCK or fail("open ZIP: $!");
-    my @s=stat($h); my @l=lstat($p);
+        && ($internal || $opened || (realpath($p)//'') eq $p);
+    my ($h,@l);
+    if ($opened) {
+        fail('invalid inherited private ZIP descriptor') unless $fs_child && ref($expected) eq 'ARRAY'
+            && $expected->[4]==0 && ($expected->[2]&0777)==0600 && $expected->[3]==1;
+        $h=$opened; @l=stat($h);
+        fail('inherited ZIP changed') unless @l && zip_stat_key(\@l) eq zip_stat_key($expected);
+        seek($h,0,0) or fail('seek inherited ZIP');
+    } else {
+        my $dir;
+        my $openpath=$p;
+        if ($>==0 && !$fs_child && !$internal) {
+            $dir=root_backup_open_dir(dirname($p));
+            $openpath=root_backup_fd_path($dir).'/'.basename($p);
+        }
+        sysopen $h,$openpath,O_RDONLY|O_NOFOLLOW|O_NONBLOCK or fail("open ZIP: $!");
+        @l=lstat($p);
+    }
+    my @s=stat($h);
     fail('unsafe ZIP file') unless @s && @l && S_ISREG($s[2]) && $s[3]==1
         && !($s[2]&0022) && $s[0]==$l[0] && $s[1]==$l[1]
         && $s[7]>0 && ($s[4]==$> || $s[4]==0);
@@ -2028,8 +2317,8 @@ sub zip_open_archive {
     return ($h,$u,$m,sha256_hex($raw),\@s);
 }
 sub zip_file_unchanged {
-    my ($p,$h,$s)=@_;
-    my @now=stat($h); my @l=lstat($p);
+    my ($p,$h,$s,$fd_only)=@_;
+    my @now=stat($h); my @l=$fd_only && $fs_child?@now:lstat($p);
     fail('ZIP file changed during verification') unless @now && @l
         && join(':',@now[0,1,2,3,4,5,7,9,10]) eq join(':',@$s[0,1,2,3,4,5,7,9,10])
         && join(':',@l[0,1,2,3,4,5,7,9,10]) eq join(':',@$s[0,1,2,3,4,5,7,9,10]);
@@ -2187,7 +2476,7 @@ sub zip_scan_payload {
 }
 sub zip_read_point {
     my ($p)=@_;
-    return owner_file_call(sub {zip_read_point($p)},1) if !$fs_child && $owner;
+    return owner_file_call(sub {zip_read_point($p)},1) if !$fs_child && $owner && !root_private_zip($p);
     fail('select a published .zip file, not a partial archive') unless $p =~ /\.zip\z/;
     fail('ZIP source overlaps installation or transaction') if under($p,$root) || (defined($work) && under($p,$work));
     my ($h,$u,$m,$ms,$s)=zip_open_archive($p);
@@ -2197,11 +2486,13 @@ sub zip_read_point {
 }
 sub zip_verify_point {
     my ($point,$limits,$standard)=@_;
-    return owner_file_call(sub {zip_verify_point($point,$limits,$standard)},1) if !$fs_child && $owner;
+    my $internal=$>==0 && !$fs_child && defined($root_backup_verify_path) && $point->{path} eq $root_backup_verify_path;
+    return owner_file_call(sub {zip_verify_point($point,$limits,$standard)},1)
+        if !$fs_child && $owner && !$internal && !root_private_zip($point->{path});
     my ($h,$u,$m,$ms,$st)=zip_open_archive($point->{path});
     fail('ZIP manifest changed since selection') unless $ms eq $point->{meta_sha} && $m->{payload_sha} eq $point->{sha};
     my $size=zip_scan_payload($u,$m,undef,$limits);
-    zip_standard_check($point->{path}) if $standard;
+    zip_standard_check(($>==0 && $st->[4]==0)?root_backup_fd_path($h):$point->{path}) if $standard;
     zip_file_unchanged($point->{path},$h,$st); $u->close; close $h;
     return {manifest=>$m,size=>$size};
 }
@@ -2214,8 +2505,20 @@ sub zip_capacity_limits {
     return {bytes=>$free-$mb,inodes=>defined($in)?$in-$mn:undef};
 }
 sub zip_extract_point {
-    my ($point,$dest,$checked)=@_;
-    return owner_file_call(sub {zip_extract_point($point,$dest,$checked)},1) if !$fs_child && $owner;
+    my ($point,$dest,$checked,$opened,$expected)=@_;
+    if (!$fs_child && $owner) {
+        if (root_private_zip($point->{path})) {
+            $checked//=zip_verify_point($point,zip_capacity_limits(),1);
+            my ($h,$u,$m,$ms,$st)=zip_open_archive($point->{path});
+            fail('ZIP changed before owner extraction') unless $ms eq $point->{meta_sha} && $m->{payload_sha} eq $point->{sha}
+                && $st->[4]==0 && ($st->[2]&0777)==0600;
+            $u->close;zip_file_unchanged($point->{path},$h,$st);
+            my $result=owner_file_call(sub {zip_extract_point($point,$dest,$checked,$h,$st)},1);
+            zip_file_unchanged($point->{path},$h,$st);close $h;
+            return $result;
+        }
+        return owner_file_call(sub {zip_extract_point($point,$dest,$checked)},1);
+    }
     $checked//=zip_verify_point($point,zip_capacity_limits(),1);
     my $size=$checked->{size}; my ($mb,$mn)=capacity_margin($size->{bytes},$size->{inodes});
     capacity_check($size->{bytes}+$mb,$size->{inodes}+$mn,1);
@@ -2223,7 +2526,7 @@ sub zip_extract_point {
     mkdir($dest,0700) or fail("restore candidate mkdir: $!");
     my $id=ident($dest);
     my $ok=eval {
-        my ($h,$u,$m,$ms,$st)=zip_open_archive($point->{path});
+        my ($h,$u,$m,$ms,$st)=zip_open_archive($point->{path},$opened,$expected);
         fail('ZIP changed before extraction') unless $ms eq $point->{meta_sha} && $m->{payload_sha} eq $point->{sha};
         local $SIG{PIPE}='IGNORE';
         open my $out,'|-','tar','--extract','--file=-','--directory='.$dest,'--numeric-owner',
@@ -2234,7 +2537,7 @@ sub zip_extract_point {
             {bytes=>$size->{bytes},inodes=>$size->{inodes}});1};
         my $e=$@; my $closed=close $out;
         die $e unless $worked; fail('tar extraction failed') unless $closed;
-        zip_file_unchanged($point->{path},$h,$st);$u->close;close $h;
+        zip_file_unchanged($point->{path},$h,$st,$opened?1:0);$u->close;close $h;
         fail('restore candidate identity changed') unless same(ident($dest),$id);
         # Compare the full metadata/content stream with neutral numeric ownership
         # before applying the existing candidate-only permission normalization.
@@ -2346,12 +2649,29 @@ sub orphan_backup_point {
     return $v;
 }
 sub autonomous_backup_points {
-    if(!$fs_child && $owner) {return @{owner_file_call(sub {[autonomous_backup_points()]},1)};}
-    my $b=sysop_backup_base(); return () unless -d $b;
+    if (!$fs_child && $owner) {
+        my $b=sysop_backup_base(1); return () unless -d $b;
+        my $dir=root_backup_open_dir($b);
+        opendir my $dh,root_backup_fd_path($dir) or fail('cannot list private backups');
+        my @names=sort grep {manager_zip_name($_)} readdir $dh; closedir $dh;
+        my @p;
+        for my $n (@names) {
+            next unless root_private_zip("$b/$n");
+            my $v=eval {zip_read_point("$b/$n")};push @p,$v if $v;
+            print STDERR "Backup not offered ($n): $@" if !$v && $@;
+        }
+        my @legacy=eval {@{owner_file_call(sub {[autonomous_backup_points()]},1)}};
+        print STDERR "Legacy backup list unavailable: $@" if $@;
+        my %seen=map {$_->{path}=>1} @p;
+        return (@p,grep {!$seen{$_->{path}}++} @legacy);
+    }
+    my $b=sysop_backup_base(1); return () unless -d $b;
     opendir my $dh,$b or fail('cannot list SYSOP backups');
     my @names=sort grep {manager_zip_name($_) || /\Aspider-\d{8}-\d{6}-[0-9a-f]{12}\z/} readdir $dh;
     closedir $dh; my @p;
     for my $n (@names) {
+        my @st=lstat("$b/$n");
+        next if $fs_child && manager_zip_name($n) && @st && $st[4]==0 && ($st[2]&0777)==0600;
         my $v=eval {manager_zip_name($n)?zip_read_point("$b/$n"):orphan_backup_point("$b/$n/spider",0)};
         push @p,$v if $v;
         print STDERR "Backup not offered ($n): $@" if !$v && $@;
@@ -3397,8 +3717,53 @@ sub loopback_candidate {
         || $l->{address} eq '::ffff:0.0.0.0');
 }
 
+# For a systemd service, classify descriptor holders against the confirmed
+# cgroup, not against a PID list taken before children fork. Every observed
+# holder must still have the same PID/start identity and belong to that unit.
+# A disappearing holder is an unstable observation, not proof of foreign
+# ownership. The readiness loop may retry only that transient condition.
+sub require_unit_listener {
+    my ($r, $port, $v) = @_;
+    my $cg = $v->{ControlGroup}//'';
+    my $name = $v->{name}//'';
+    fail("unconfirmed listener unit $r") unless $v->{confirmed}
+        && $name =~ /\A[A-Za-z0-9_.@-]+\.service\z/
+        && $cg =~ m{\A/(?:[^/]+/)*\Q$name\E\z};
+    my @l = grep {loopback_candidate($_, $port)} tcp_listeners();
+    fail("no loopback listener for $r port $port") unless @l;
+    my %observed;
+    for my $pid (all_pids()) {
+        my $p = proc_info($pid) or next;
+        $observed{$pid} = $p->{start};
+    }
+    my $owners = listener_owners(\%observed);
+    my $net = readlink('/proc/self/ns/net')//'';
+    fail('cannot identify network namespace') unless length $net;
+    for my $l (@l) {
+        my $inode = $l->{inode};
+        my $holders = $owners->{$inode} // [];
+        fail("listener not owned by expected process set: $r port $port") unless @$holders;
+        for my $pid (@$holders) {
+            my $p = proc_info($pid);
+            fail("listener ownership snapshot changed: $r port $port") unless $p
+                && same($p->{start}, $observed{$pid});
+            fail("listener ownership snapshot changed: $r port $port")
+                unless (readlink("/proc/$pid/ns/net")//'') eq $net;
+            if ($p->{cgroup} !~ /(?:^|\n)[^\n]*?:\Q$cg\E(?:\n|\/|$)/) {
+                print STDERR "LISTENER FOREIGN role=$r port=$port inode=$inode pid=$pid start=$p->{start}\n";
+                fail("listener also held by another process: $r port $port");
+            }
+        }
+    }
+    my $socket = join(',', sort map {$_->{inode}} @l);
+    my $after = join(',', sort map {$_->{inode}} grep {loopback_candidate($_, $port)} tcp_listeners());
+    fail("listener ownership snapshot changed: $r port $port") unless $after eq $socket;
+    return $socket;
+}
+
 sub require_listener {
-    my ($r, $port, $known) = @_;
+    my ($r, $port, $known, $unit) = @_;
+    return require_unit_listener($r, $port, $unit) if $unit;
     my @l = grep {loopback_candidate($_, $port)} tcp_listeners();
     my $owned = listener_owners($known);
     fail("no loopback listener for $r port $port") unless @l;
@@ -3607,12 +3972,12 @@ sub observe_response {
 }
 
 sub observe_owned_endpoint {
-    my ($r, $type, $port, $known, $check) = @_;
-    my $socket = require_listener($r, $port, $known);
+    my ($r, $type, $port, $known, $check, $unit) = @_;
+    my $socket = require_listener($r, $port, $known, $unit);
     my $obs = observe_response($type, $port);
     $check->();
     fail('listener changed during observation') unless require_listener($r, $port,
-        $known) eq $socket;
+        $known, $unit) eq $socket;
     return $obs;
 }
 
@@ -3693,10 +4058,11 @@ sub integration_check {
     for my $r (@start) {
         next unless $ports{$r};
         my $ok = eval{
-            my ($known, $check);
+            my ($known, $check, $listener_unit);
             my $v = $u->{$r};
             if ($v->{confirmed} && unit_definition_ok($v, $r)) {
                 $known = unit_members($v);
+                $listener_unit = $v;
                 $check = sub{
                     my $a = unit_info($r);
                     fail('unit changed during observation') unless $a->{confirmed}
@@ -3719,7 +4085,7 @@ sub integration_check {
                 fail('no unique verified endpoint owner')
             }
             my $obs = observe_owned_endpoint($r, $r eq 'spider'?'banner':'http', $ports{$r}, $known,
-                $check);
+                 $check, $listener_unit);
             print 'PROBE OBSERVATION ', $json->encode({role => $r, %$obs}), " (review required)\n";
             1;
         };
@@ -3875,13 +4241,13 @@ sub probe_unit {
     fail("missing confirmed functional probe for $r") unless ref($p) eq 'HASH';
     fail("unconfirmed unit for $r") unless unit_definition_ok($v, $r) && $v->{confirmed};
     my $id = unit_identity($v);
-    my $socket = require_listener($r, $p->{port}, unit_members($v));
+    my $socket = require_listener($r, $p->{port}, undef, $v);
     probe_service($r, $p);
     my $after = unit_info($r, $v->{name});
     fail("unit changed during probe $r") unless unit_definition_ok($after, $r) && $after->{confirmed}
         && same($after->{unit_sha}, $v->{unit_sha}) && unit_identity($after) eq $id;
     fail("listener changed during probe $r") unless require_listener($r, $p->{port},
-        unit_members($after)) eq $socket;
+        undef, $after) eq $socket;
 }
 
 sub required_runtime_modules {
@@ -4757,7 +5123,7 @@ sub readiness_command_timeout {
 
 sub readiness_retryable {
     my ($error) = @_;
-    return $error =~ /\AERROR: (?:no loopback listener for [a-z]+ port \d+|functional probe failed for [a-z]+)\n\z/;
+    return $error =~ /\AERROR: (?:no loopback listener for [a-z]+ port \d+|listener ownership snapshot changed: [a-z]+ port \d+|functional probe failed for [a-z]+)\n\z/;
 }
 
 # Identity and unit checks are not retryable. Missing sockets and a functional
@@ -5508,6 +5874,7 @@ sub cleanup_committed_old {
 
 sub discard_interrupted_zip_part {
     return unless ($j->{backup_format}//'') eq 'zip-pax-v1';
+    return root_backup_cleanup_warn() if ($j->{operation}//'') eq 'backup' && ($j->{root_backup}//0)==1;
     my $p=$j->{backup_path}//'';
     return unless length($p);
     my $ok=eval {
@@ -5958,6 +6325,7 @@ sub archive_tx {
     }
     fail('unresolved transaction must not be archived')
         unless $state =~  /\A(?:PLANNED|STAGED|COMMITTED|ROLLED_BACK)\z/;
+    root_backup_cleanup_warn() if ($j->{operation}//'') eq 'backup' && ($j->{root_backup}//0)==1;
     my $expected = $state eq 'COMMITTED'?$j->{new_id}:$j->{old_id};
     fail('active tree identity changed') unless same(ident($root), $expected);
     fail('committed cleanup pending; original retained') if $state eq 'COMMITTED' && !cleanup_committed_old();
@@ -7238,7 +7606,8 @@ sub ui_services {
 }
 
 sub ui_service_table {
-    my ($s) = @_;
+    my ($s, $action) = @_;
+    $action //= 'update';
     for my $r(@start) {
         print "\n" if $r ne $start[0];
         my $x = $s->{roles}{$r};
@@ -7250,7 +7619,7 @@ sub ui_service_table {
         if ($x->{manual} && ($x->{manual_unit_guard}{load}//'') eq 'loaded') {
             print "                 Unit: $x->{unit} ($x->{companion_state}; left unchanged)\n";
         }
-        print "                 After update: $x->{after}\n"
+        print "                 After $action: $x->{after}\n"
     }
     print "\n";
     for my $b(@{$s->{block}}) {
@@ -7665,7 +8034,7 @@ sub restore_prepare_zip {
 }
 
 sub backup_transaction {
-    my ($services,$probes)=@_;
+    my ($services,$probes,$published)=@_;
     fail('backup requires live confirmation') unless LIVE_ENABLED;
     acquire(1);
     if (replacement_boundary($root) && exists_path("$work/journal.json")) {
@@ -7675,17 +8044,19 @@ sub backup_transaction {
     }
     rollover_workspace(); configure_tmp();
 
-    tools_check();zip_require(); no_mounts($root,1); backup_preflight($root,0,1);
+    root_backup_tools_check();root_backup_inventory($root,0);
     my $v=zip_revision($root); $branch=valid_branch($v->{branch})?$v->{branch}:'mojo';
     my $base=sysop_backup_base(1); my $name=backup_zip_name($v);
+    root_backup_destination($base);
     $j={version=>1,operation=>'backup',root=>$root,fixture=>$fixture?1:0,systemd_fixture=>$systemd_fixture?1:0,
         branch=>$branch,head=>$v->{head},old_id=>ident($root),new_id=>ident($root),backup=>0,reserve=>$reserve,
-        owner=>$owner,group=>$group,backup_path=>"$base/$name",backup_format=>'zip-pax-v1'};
+        owner=>$owner,group=>$group,backup_path=>"$base/$name",backup_format=>'zip-pax-v1',root_backup=>1};
     $j->{home_layout}=1 if $home_fs; checkpoint('PLANNED');
     my $ok=eval {
         local $SIG{INT}=sub {fail('interrupted')};local $SIG{TERM}=sub {fail('terminated')};
         local $approved_services=$services; local $approved_probes=$probes;
         local $manual_launch_dir="$root/perl";
+        my $ctx=root_backup_prepare($base,$name);
         $j->{services}=service_plan();save_manual_environments();checkpoint('STOPPING');
         for my $r (@stop) {
             next unless $j->{services}{$r}{initial};
@@ -7694,17 +8065,21 @@ sub backup_transaction {
         }
         quiescent();
         fail('active installation changed before backup') unless same(ident($root),$j->{old_id});
-        backup_preflight($root,1,1);checkpoint('QUIESCENT');
+        root_backup_inventory($root,1);checkpoint('QUIESCENT');
         checkpoint('BACKING_UP');ui_event('Measuring, creating and verifying compressed backup');
-        my $z=external_backup_zip($base,$name,1);
+        my $z=root_backup_zip($ctx);
         @{$j}{qw(backup_sha backup_meta_sha backup_created backup_bytes)}=@{$z}{qw(sha meta_sha created bytes)};
-        checkpoint('BACKING_UP');quiescent();
+        checkpoint('BACKING_UP');
+        $$published = { %$z } if $published;
+        ui_event('[ OK ] ZIP verified and published');
+        quiescent();
         fail('active installation changed during backup') unless same(ident($root),$j->{old_id});
         checkpoint('STARTING');ui_event('Restoring original service state');restore_policy('initial');
         checkpoint('VERIFIED');checkpoint('COMMITTED');1;
     };
     if(!$ok) {
         my $e=$@;print STDERR $e;
+        root_backup_cleanup_warn() if $j->{state} eq 'PLANNED';
         if($j->{state}!~/\A(?:PLANNED|COMMITTED)\z/) {
             my $r=eval {recover_tx();1};
             if(!$r){print STDERR "RECOVERY REQUIRED: $@";eval{checkpoint('RECOVERY_REQUIRED')};}
@@ -7722,30 +8097,40 @@ sub ui_backup {
     # BACKUP does not install or update DXSpider. Check actual requirements before stopping services.
     print "  Checking backup requirements only; no runtime package installation.\n";
     my ($ok,$details)=ui_step('Checking backup access and tools',sub {
-        tools_check();zip_require();backup_preflight($root,0,1);no_mounts($root,1);
-                my $base=sysop_backup_base(1);my $b=backup_sizes($root,0);
-        my $capacity_path=exists_path($base)?$base:dirname($base);
-        my ($free,$in)=available_capacity($capacity_path);
-
-        my ($mb,$mn)=capacity_margin(0,0);capacity_check($mb+1048576,$mn+2,0,$capacity_path);
+        root_backup_tools_check();my $b=root_backup_inventory($root,0);
+        my $base=sysop_backup_base(1);my $dir=root_backup_destination($base);
+        my ($free,$in)=available_capacity(root_backup_fd_path($dir));
         return {base=>$base,estimate=>$b->{bytes},free=>$free,version=>zip_revision($root)};
     });return 1 unless $ok;
     print '  Installation: ',ui_safe($root),"\n  Version/build: ",ui_safe($details->{version}{describe}),
         "\n  Backup directory: ",ui_safe($details->{base}),"\n  Uncompressed estimate: ",ui_gib($details->{estimate}),
         "\n  Available: ",ui_gib($details->{free}),"\n";
-    print "  ZIP is streamed directly; exact compressed capacity is checked after services stop.\n  Historical log contents are excluded; original installation is not replaced.\n";
+    print "  BACKUP runs as root; ZIP is private (root-owned, 0600).\n  Existing source and destination permissions are not changed.\n  ZIP is streamed directly; exact compressed capacity is checked after services stop.\n  Historical log contents are excluded; original installation is not replaced.\n";
     print "  Filesystem lost+found is excluded from the ZIP and is not modified.\n" if mounted_lost_found($root);
     my ($sok,$services)=ui_step('Detecting running services',sub {ui_services()});return 1 unless $sok;
-    ui_service_table($services);return 1 if @{$services->{block}};
+    ui_service_table($services, 'backup');return 1 if @{$services->{block}};
     if (!LIVE_ENABLED) { $ui_outcome='preview'; return 0; }
     my $probes=ui_probe_preview($services);return 1 unless ui_probes_complete($services,$probes);
     return 0 unless ui_yes('Create compressed backup now? Running services will be interrupted',0);
     ui_section('CREATING BACKUP');
-    my ($done,$path,$error)=ui_step('Creating verified ZIP backup',sub {backup_transaction($services,$probes)});
+    my $published;
+    my ($done,$path,$error)=ui_step('Backup and service recovery',sub {backup_transaction($services,$probes,\$published)});
     close $lock if $lock;undef $lock;
     ui_section('BACKUP RESULT',0);
     if($done){$ui_outcome='success';ui_result('[ OK ] Backup created successfully.');print "  Backup: ",ui_safe($path),"\n  Size: ",ui_gib($j->{backup_bytes}),"\n  Original service state restored.\n";return 0;}
-    ui_result('[FAIL] Backup operation did not complete.');print '  Reason: ',ui_safe($error),"\n";
+    if ($published) {
+        ui_result('[ OK ] Backup ZIP created and verified.');
+        print "  Backup: ",ui_safe($published->{path}),"\n  Size: ",ui_gib($published->{bytes}),"\n";
+        ui_result('[FAIL] Post-backup operation reported an error.');
+        if (($j->{state}//'') eq 'ROLLED_BACK') {
+            ui_result('[ OK ] Original service state restored by recovery.');
+        } else {
+            ui_result('[FAIL] Service recovery not confirmed; review technical log.');
+        }
+    } else {
+        ui_result('[FAIL] Backup operation did not complete.');
+    }
+    print '  Reason: ',ui_safe($error),"\n";
     print '  Transaction state: ',ui_safe($j->{state}//'unknown'),"\n" if $j;return 1;
 }
 
@@ -9620,7 +10005,7 @@ sub interactive {
                 $normalize_update = 1;
             } else {
                 my $identity = identity_stat("$selected/perl/cluster.pl", 0);
-                return ui_finish(0) if $identity && !ui_check_home_layout($selected, $identity->[0]);
+                return ui_finish(0) if $action ne 'backup' && $identity && !ui_check_home_layout($selected, $identity->[0]);
                 $root = validate_root($selected, 1, undef,
                     $action eq 'backup'?'backup':$action eq 'restore'?'backup-recovery':'');
 
@@ -9801,7 +10186,7 @@ sub compatibility_check {
 
 sub usage {
     print <<'HELP';
-DXSpider Manager 2.0-rc30 — interactive install, update, backup and restore
+DXSpider Manager 2.0-rc32 — interactive install, update, backup and restore
   perl dxspider-manager.pl            Production menu; root and terminal required
   perl dxspider-manager.pl --preview  Preparation only (no service actions)
   perl dxspider-manager.pl --live     Explicit production mode (compatibility)
