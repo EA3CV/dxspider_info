@@ -25,7 +25,7 @@
 # Optional: --startup-timeout=N (seconds per readiness phase; default 120).
 #
 # DXSpider copyright: Dirk Koopman G1TLH.
-# DXSpider Manager: Kin EA3CV - version 2.0-rc29.1 - 2026-12-11.
+# DXSpider Manager: Kin EA3CV - version 2.0-rc30 - 2026-12-15.
 #
 
 
@@ -48,7 +48,7 @@ use POSIX qw(WNOHANG setsid);
 use Time::HiRes qw(sleep clock_gettime CLOCK_MONOTONIC alarm);
 use Errno qw(ENOENT);
 
-use constant VERSION => '2.0-rc29.1';
+use constant VERSION => '2.0-rc30';
 
 my $live_requested = 0;
 my $preview_requested = 0;
@@ -2273,9 +2273,8 @@ sub external_backup_zip {
     fail('backup base changed') unless sysop_backup_base($standalone) eq $base;
     my $base_id=ident($base); my $source_id=ident($root);
     no_mounts($root,$standalone);
-    # Audit the filtered tree, not the excluded logs; do not read a full
-    # additional uncompressed archive solely for this safety check.
-    walk("$root/.",sub {},(stat($root))[0],undef,backup_prune($root));
+    # Repeat the filtered access and safety check in the actual archive worker.
+    backup_preflight($root,1,$standalone);
     my $measured=zip_measure_source($root);
     my $portable=zip_source_stream($root,1);
     my $m={format=>'DXSpider Manager ZIP/PAX',schema=>1,created=>time,source_uid=>$owner,source_gid=>$group,
@@ -2509,9 +2508,9 @@ sub copy_persistent {
 # non-root worker, verify contents/metadata apart from the explicitly approved
 # UID/GID mapping, then apply a non-widening permission policy to the candidate.
 sub normalization_audit {
-    my ($tree, $strict, $allow_root_mount) = @_;
+    my ($tree, $strict, $allow_root_mount, $backup_only) = @_;
     if (!$fs_child && $owner) {
-        return owner_file_call(sub {normalization_audit($tree, $strict, $allow_root_mount)}, 1);
+        return owner_file_call(sub {normalization_audit($tree, $strict, $allow_root_mount, $backup_only)}, 1);
     }
     my $vanished = 0;
     no_mounts($tree,$allow_root_mount);
@@ -2522,7 +2521,12 @@ sub normalization_audit {
     my $dev = (stat($tree))[0];
     my %links;
     my %reserved=map {("$tree/$_",1)} ($allow_root_mount ? backup_reserved($tree):());
-    walk($tree, sub {
+    # The ZIP includes excluded directories themselves, but not their children.
+    # Use the same path spelling and pruning rule as the archive inventory.
+    my $prune = $backup_only ? backup_prune($tree) : undef;
+    my $start = $backup_only ? "$tree/." : $tree;
+    $reserved{"$tree/./$_"}=1 for $backup_only ? backup_reserved($tree) : ();
+    walk($start, sub {
         my ($path, $st) = @_;
         return if $reserved{$path};
         if (!$strict && !exists_path($path)) { ++$vanished; return; }
@@ -2545,13 +2549,15 @@ sub normalization_audit {
             $links{$key}[0]++;
             $links{$key}[1] = $st->[3];
         }
-    }, $dev, $strict ? undef : \$vanished, keys(%reserved) ? sub {$reserved{$_[0]}} : undef);
+    }, $dev, $strict ? undef : \$vanished, $backup_only ? $prune :
+        keys(%reserved) ? sub {$reserved{$_[0]}} : undef);
     if (grep {$_->[0] != $_->[1]} values %links) {
         if ($strict || !$vanished) { push @blocked, 'hardlink outside installation'; }
         else { print "NOTICE: transient entries; hardlinks will be checked again after stop.\n"; }
     }
     print "NOTICE: $vanished transient entries disappeared; strict inventory after stop.\n" if $vanished;
-    print "NORMALIZATION AUDIT entries=$total different=", scalar(@bad), "\n";
+    print ($backup_only ? "BACKUP AUDIT" : "NORMALIZATION AUDIT");
+    print " entries=$total different=", scalar(@bad), "\n";
     print '  ', $_, ': ', $counts{$_}, "\n" for sort keys %counts;
     print '  MODE ', $_, ': ', $modes{$_}, "\n" for sort keys %modes;
     print '  DIFFERENT ', $json->encode($_), "\n" for @bad;
@@ -2569,8 +2575,31 @@ sub normalization_preflight {
     }
     my $audit = normalization_audit($tree, $strict, $allow_root_mount);
     fail('normalization blocked; review ownership and access audit in log') if $audit->{blocked};
-    fail('exact additional backup cannot be preserved by non-root worker; save required data separately or cancel')
-        if $additional_backup && $audit->{not_preservable};
+    # The legacy fixture copies a directory rather than streaming a ZIP, so
+    # it still requires reproducible numeric ownership on its destination.
+    if ($additional_backup) {
+        if ($fixture) {
+            fail('exact directory backup cannot be preserved by non-root worker') if $audit->{not_preservable};
+        } else {
+            backup_preflight($tree, $strict, $allow_root_mount);
+        }
+    }
+    return $audit;
+}
+
+# PAX records numeric source ownership without having to chown source files
+# or create a replica with those IDs. Keep all other safety checks in force.
+sub backup_preflight {
+    my ($tree, $strict, $allow_root_mount) = @_;
+    if (!$owner) {
+        my $reason = '';
+        fail("root-run backup requires a root-only target group ($reason)")
+            unless private_sysop_group($tree, 0, $group, \$reason, 1);
+    }
+    my $audit = normalization_audit($tree, $strict, $allow_root_mount, 1);
+    fail('backup blocked; review access and safety audit in log') if $audit->{blocked};
+    print "NOTICE: mixed ownership will be recorded in PAX; original ownership is not changed.\n"
+        if $audit->{different};
     return $audit;
 }
 
@@ -7646,7 +7675,7 @@ sub backup_transaction {
     }
     rollover_workspace(); configure_tmp();
 
-    tools_check();zip_require(); no_mounts($root,1); normalization_preflight($root,1,0,1);
+    tools_check();zip_require(); no_mounts($root,1); backup_preflight($root,0,1);
     my $v=zip_revision($root); $branch=valid_branch($v->{branch})?$v->{branch}:'mojo';
     my $base=sysop_backup_base(1); my $name=backup_zip_name($v);
     $j={version=>1,operation=>'backup',root=>$root,fixture=>$fixture?1:0,systemd_fixture=>$systemd_fixture?1:0,
@@ -7665,7 +7694,7 @@ sub backup_transaction {
         }
         quiescent();
         fail('active installation changed before backup') unless same(ident($root),$j->{old_id});
-        normalization_preflight($root,1,1,1);checkpoint('QUIESCENT');
+        backup_preflight($root,1,1);checkpoint('QUIESCENT');
         checkpoint('BACKING_UP');ui_event('Measuring, creating and verifying compressed backup');
         my $z=external_backup_zip($base,$name,1);
         @{$j}{qw(backup_sha backup_meta_sha backup_created backup_bytes)}=@{$z}{qw(sha meta_sha created bytes)};
@@ -7693,7 +7722,7 @@ sub ui_backup {
     # BACKUP does not install or update DXSpider. Check actual requirements before stopping services.
     print "  Checking backup requirements only; no runtime package installation.\n";
     my ($ok,$details)=ui_step('Checking backup access and tools',sub {
-        tools_check();zip_require();normalization_preflight($root,1,0,1);no_mounts($root,1);
+        tools_check();zip_require();backup_preflight($root,0,1);no_mounts($root,1);
                 my $base=sysop_backup_base(1);my $b=backup_sizes($root,0);
         my $capacity_path=exists_path($base)?$base:dirname($base);
         my ($free,$in)=available_capacity($capacity_path);
@@ -8161,10 +8190,7 @@ sub ui_update_plan {
     return 1 unless $ok;
     print "  Candidate ownership and permissions will always be normalized.\n";
     print "  Original installation remains unchanged until activation; personal HOME files are preserved.\n";
-    if ($audit->{not_preservable}) {
-        print "  Exact optional backup unavailable with mixed ownership; save any required data separately.\n";
-        $backup = 0;
-    } else {
+    {
         $backup = ui_yes('Create an additional backup?', 1);
         return 0 unless defined $backup;
         if ($backup) {
@@ -8176,6 +8202,8 @@ sub ui_update_plan {
                 $backup=0;
             } else {
                 return 1 unless update_dependencies(1);
+                my ($bok) = ui_step('Checking additional backup access', sub {backup_preflight($root,0,0)});
+                return 1 unless $bok;
                 print '  Backup directory: ', ui_safe($dir), " (ZIP)\n";
             }
         }
@@ -9701,9 +9729,13 @@ sub compatibility_check {
             }
             return 1;
         });
-        my $a = $check->('Ownership and access (candidate normalization)', sub { normalization_preflight($root, 0) });
-        if ($a && $a->{not_preservable}) {
-            $report->('DEFERRED', 'Additional exact backup', 'mixed ownership; original tree remains available for rollback');
+        $check->('Ownership and access (candidate normalization)', sub { normalization_preflight($root, 0) });
+        my $ba = eval {backup_preflight($root,0,0)};
+        if ($ba) {
+            $report->('PASS', 'Additional ZIP backup access', 'numeric source ownership recorded in archive');
+        } else {
+            my $err = $@; chomp $err;
+            $report->('DEFERRED', 'Additional ZIP backup access', $err);
         }
         $check->('Installed Git and local modifications', sub {
             my $v = ui_revision($root);
@@ -9769,7 +9801,7 @@ sub compatibility_check {
 
 sub usage {
     print <<'HELP';
-DXSpider Manager 2.0-rc29.1 — interactive install, update, backup and restore
+DXSpider Manager 2.0-rc30 — interactive install, update, backup and restore
   perl dxspider-manager.pl            Production menu; root and terminal required
   perl dxspider-manager.pl --preview  Preparation only (no service actions)
   perl dxspider-manager.pl --live     Explicit production mode (compatibility)
