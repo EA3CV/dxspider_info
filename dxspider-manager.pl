@@ -25,7 +25,7 @@
 # Optional: --startup-timeout=N (seconds per readiness phase; default 120).
 #
 # DXSpider copyright: Dirk Koopman G1TLH.
-# DXSpider Manager: Kin EA3CV - version 2.0-rc32 - 2026-12-15.
+# DXSpider Manager: Kin EA3CV - version 2.0-rc34 - 2026-12-16.
 #
 
 
@@ -48,7 +48,7 @@ use POSIX qw(WNOHANG setsid);
 use Time::HiRes qw(sleep clock_gettime CLOCK_MONOTONIC alarm);
 use Errno qw(ENOENT);
 
-use constant VERSION => '2.0-rc32';
+use constant VERSION => '2.0-rc34';
 
 my $live_requested = 0;
 my $preview_requested = 0;
@@ -713,7 +713,11 @@ sub installation_identity {
     my $service = identity_unit($unit);
     my $file = identity_stat("$path/perl/cluster.pl", 0);
     my $tree = identity_stat($path, 1);
-    my $target = $process // $service // $file;
+    # The service's primary group controls execution, NOT the filesystem
+    # ownership policy. Preserve the existing installation's real owner and
+    # group. Never derive an installation GID from User=/Group= in systemd.
+    my $target = $file // $tree // $process // $service;
+
     my @account = $target ? getpwuid($target->[0]) : ();
     my $home = @account ? identity_stat($account[7], 1) : undef;
     my @errors;
@@ -724,11 +728,21 @@ sub installation_identity {
         if ($unit->{associated}//0) && ($unit->{ActiveState}//'') eq 'active' && !$service;
     push @errors, 'Installation account could not be resolved' unless $target && @account
         && defined(getgrgid($target->[1]));
-    # Do not switch runtime identity or the recovery account behind the user's back.
+    # The tree and cluster.pl should agree; do not silently select one if they
+    # conflict. Runtime User must agree with installation User, but Group may
+    # be the account's primary group rather than its supplementary tree group.
+    push @errors, 'Installation directory differs from cluster.pl ownership; review before update'
+        if $file && $tree && join(':', @$file) ne join(':', @$tree);
     for my $item (['Process', $process], ['Service', $service]) {
         next if $manual && $item->[0] eq 'Service' && unit_stopped($unit);
-        push @errors, "$item->[0] differs from proposed account; resolve identity before update"
-            if $target && $item->[1] && join(':', @{$item->[1]}) ne join(':', @$target);
+        push @errors, "$item->[0] user differs from installation owner; resolve identity before update"
+            if $target && $item->[1] && $item->[1][0] != $target->[0];
+    }
+    if ($target && @account && $target->[1] != $account[3]) {
+        my ($ok, $groups) = capture_status('timeout', '10', 'id', '-G', '--', $account[0]);
+        push @errors, 'Installation owner supplementary group membership cannot be verified'
+            unless $ok && $groups =~ /\A\d+(?:[ \t]+\d+)*\s*\z/
+                && grep { $_ == $target->[1] } split /\s+/, $groups;
     }
     return {columns => [$process, $service, $file, $tree, $home],
         target => $target, home => @account ? $account[7] : '', errors => \@errors,
@@ -787,13 +801,8 @@ sub ui_confirm_identity {
         ui_safe(scalar(getgrgid($gid))//$gid), "\n";
     my $confirmed = ui_yes('Is this information correct?', 1);
     return $confirmed unless $confirmed;
-    my @different = grep {defined($_) && $_->[1] != $gid} @{$info->{columns}}[2,3];
-    if (@different) {
-        print "\n  WARNING: The installation group differs from the runtime group.\n";
-        print "  The candidate will be normalized to the runtime group shown above.\n";
-        print "  The original tree and backups will not be modified by normalization.\n";
-        return ui_yes('Authorize installation group normalization?', 0);
-    }
+    # Runtime group can differ safely from the existing installation group.
+    # Candidate normalization uses the *installation* owner/group shown above.
     return 1;
 }
 
@@ -840,10 +849,16 @@ sub validate_root {
     if ($approved) {
 
         ($owner, $group) = @$approved;
-        if ($saved) {
+        if ($saved && (!defined($saved->{owner}) || !defined($saved->{group})
+                || $saved->{owner} != $owner || $saved->{group} != $group)) {
+            # Never weaken recovery for a nonterminal or review-required journal.
+            # A *completed* old transaction can be archived under its recorded
+            # identity while holding the stable per-installation lock, before
+            # acquiring the workspace with the new installation identity.
             fail('existing transaction uses a different account; resolve or archive it before changing ownership')
                 unless defined($saved->{owner}) && defined($saved->{group})
-                    && $saved->{owner} == $owner && $saved->{group} == $group;
+                && ($saved->{state}//'') =~ /\A(?:STAGED|COMMITTED|ROLLED_BACK)\z/
+                && ($saved->{reconciliation}{status}//'') ne 'REVIEW_REQUIRED';
         }
     } elsif ($saved && ($saved->{normalize_update} || $saved->{normalize_restore})) {
         fail('invalid normalized journal account') unless defined($saved->{owner})
@@ -2127,8 +2142,8 @@ sub validate_backup_home {
     fail('backup HOME must be on the installation filesystem') unless $standalone || (stat($check))[0] == (stat($root))[0];
     if (exists_path($base)) {
         my @st = lstat($base);
-        fail('unsafe backup directory (requires owner, group and mode 0700)')
-            unless @st && S_ISDIR($st[2]) && $st[4] == $owner && $st[5] == $group
+        fail('unsafe backup directory (requires owner and mode 0700)')
+            unless @st && S_ISDIR($st[2]) && $st[4] == $owner
                 && ($st[2]&0777) == 0700 && (realpath($base)//'') eq $base;
         no_mounts($base,$standalone);
     }
@@ -6336,6 +6351,42 @@ sub archive_tx {
 }
 
 # Called only while holding the stable per-installation lock.
+# A completed transaction may belong to a prior installation GID. Archive it
+# using the *recorded* account, never by chowning the existing workspace.
+# Retain the stable lock until archive_tx has verified state/tree/reconciliation.
+sub archive_terminal_foreign_identity {
+    my ($previous) = @_;
+    return unless $previous;
+    return if defined($previous->{owner}) && defined($previous->{group})
+        && $previous->{owner} == $owner && $previous->{group} == $group;
+    fail('different-account transaction requires recovery before UPDATE')
+        unless defined($previous->{owner}) && defined($previous->{group})
+        && ($previous->{state}//'') =~ /\A(?:STAGED|COMMITTED|ROLLED_BACK)\z/
+        && ($previous->{reconciliation}{status}//'') ne 'REVIEW_REQUIRED';
+    my ($target_owner,$target_group)=($owner,$group);
+    my $archived;
+    my $ok=eval {
+        ($owner,$group)=@{$previous}{qw(owner group)};
+        acquire(0);
+        load_journal();
+        fail('previous transaction changed before archival')
+            unless $j->{state} eq $previous->{state}
+            && $j->{owner} == $previous->{owner} && $j->{group} == $previous->{group}
+            && ($j->{sequence}//0) == ($previous->{sequence}//0)
+            && same($j->{old_id},$previous->{old_id})
+            && same($j->{new_id},$previous->{new_id});
+        $archived=archive_tx();
+        1;
+    };
+    my $err=$@;
+    close $lock if $lock;
+    undef $lock;
+    ($owner,$group)=($target_owner,$target_group);
+    $j=undef;
+    die $err unless $ok;
+    return $archived;
+}
+
 sub rollover_workspace {
     return unless exists_path("$work/journal.json");
     my $archived = archive_tx();
@@ -8618,6 +8669,10 @@ sub ui_update_plan {
     my ($staged) = ui_step('Downloading fresh Git candidate', sub {
         local @ENV{qw(TMPDIR TEMP TMP)};
         fail('root required for staging') unless $> == 0;
+        # Terminal journals from a different group must be archived with their
+        # original recorded identity BEFORE creating a new owner workspace.
+        my (undef, $previous) = ui_journal();
+        archive_terminal_foreign_identity($previous);
         acquire(1); rollover_workspace(); prepare(); return 1;
     });
     close $lock if $lock; undef $lock;
@@ -9995,17 +10050,18 @@ sub interactive {
                 if (!$confirmed) {
                     print {$ui_log} "RESULT cancelled during identity confirmation\n";
                     print "  Cancelled. No installation changes made.\n";
-                    return ui_finish(0);
+                    $ui_outcome='cancelled';
+                    return 1; # exit eval successfully; ui_finish runs once after eval
                 }
                 my $now = identity_stat("$selected/perl/cluster.pl", 0);
                 fail('cluster.pl identity changed during selection') unless $now
                     && $json->encode($now) eq $json->encode($info->{columns}[2]);
-                return ui_finish(0) unless ui_check_home_layout($selected, $info->{target}[0]);
+                return 1 unless ui_check_home_layout($selected, $info->{target}[0]);
                 $root = validate_root($selected, 0, $info->{target});
                 $normalize_update = 1;
             } else {
                 my $identity = identity_stat("$selected/perl/cluster.pl", 0);
-                return ui_finish(0) if $action ne 'backup' && $identity && !ui_check_home_layout($selected, $identity->[0]);
+                return 1 if $action ne 'backup' && $identity && !ui_check_home_layout($selected, $identity->[0]);
                 $root = validate_root($selected, 1, undef,
                     $action eq 'backup'?'backup':$action eq 'restore'?'backup-recovery':'');
 
@@ -10186,7 +10242,7 @@ sub compatibility_check {
 
 sub usage {
     print <<'HELP';
-DXSpider Manager 2.0-rc32 — interactive install, update, backup and restore
+DXSpider Manager 2.0-rc34 — interactive install, update, backup and restore
   perl dxspider-manager.pl            Production menu; root and terminal required
   perl dxspider-manager.pl --preview  Preparation only (no service actions)
   perl dxspider-manager.pl --live     Explicit production mode (compatibility)
