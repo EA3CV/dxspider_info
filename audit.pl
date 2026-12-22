@@ -19,6 +19,7 @@
 # EA3CV Kin <ea3cv@cronux.net>
 #
 # 20260614 v1.8
+# 20261222 v1.9 - Explicit DXSpider command handler and safe connection direction.
 #
 
 use strict;
@@ -28,11 +29,8 @@ use POSIX qw(strftime);
 use File::Basename;
 use Digest::SHA qw(sha256_hex);
 
-my $self = shift;
-my $mode = shift || "";
-
-return 1 unless $self->priv >= 9;
-
+# Keep the configuration and helpers at file scope. DXSpider recognises
+# the explicit handler below and does not wrap them in a named subroutine.
 my $AUDIT_SERVER = "http://51.210.246.141:9090";
 
 my $AUDIT_DIR    = "/spider/local_data";
@@ -252,7 +250,7 @@ sub collect_connections {
         my ($dir, $cnum) = ("", "");
 
         if ($conn) {
-            $dir  = $conn->{sort};
+            $dir  = $conn->{sort} // "";
             $cnum = $conn->{cnum};
         }
 
@@ -398,7 +396,8 @@ sub is_private_or_local_ipv6 {
     return 0;
 }
 
-sub is_public_ip {
+# Preserve the audit classifier without overwriting DXUtil::is_public_ip.
+sub _audit_is_public_ip {
     my $ip = trim(shift);
     return 0 unless defined $ip && $ip ne "";
 
@@ -498,8 +497,8 @@ sub collect_localhost_alias {
     my $alias4_defined = defined $alias4 && $alias4 ne "";
     my $alias6_defined = defined $alias6 && $alias6 ne "";
 
-    my $alias4_public = $alias4_defined ? is_public_ip($alias4) : 0;
-    my $alias6_public = $alias6_defined ? is_public_ip($alias6) : 0;
+    my $alias4_public = $alias4_defined ? _audit_is_public_ip($alias4) : 0;
+    my $alias6_public = $alias6_defined ? _audit_is_public_ip($alias6) : 0;
 
     my $has_ipv4_local = scalar grep { is_ipv4($_) && is_private_or_local_ipv4($_) } @system_ips;
     my $has_ipv6_local = scalar grep { is_ipv6($_) && is_private_or_local_ipv6($_) } @system_ips;
@@ -1298,20 +1297,30 @@ sub output_rekey_result {
     return @out;
 }
 
-my $report = collect_report();
+sub handle
+{
+    my $self = shift;
+    my $mode = shift || "";
 
-if ($mode eq "json") {
-    return (1, output_json($report));
+    return 1 unless $self->priv >= 9;
+
+    my $report = collect_report();
+
+    if ($mode eq "json") {
+        return (1, output_json($report));
+    }
+
+    if ($mode eq "send") {
+        my $res = send_report($report);
+        return (1, output_send_result($res));
+    }
+
+    if ($mode eq "rekey") {
+        my $res = enrol_or_rekey(1);
+        return (1, output_rekey_result($res));
+    }
+
+    return (1, output_table($report));
 }
 
-if ($mode eq "send") {
-    my $res = send_report($report);
-    return (1, output_send_result($res));
-}
-
-if ($mode eq "rekey") {
-    my $res = enrol_or_rekey(1);
-    return (1, output_rekey_result($res));
-}
-
-return (1, output_table($report));
+1;
