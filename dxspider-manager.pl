@@ -13,6 +13,8 @@
 #
 # Run as root; DXSpider itself runs under its configured account.
 # The optional native C client is not built or managed by this program.
+# Install/update require libssh >= 0.10.6 (libssh.so.4) and FFI::Platypus >= 2.00.
+# This prepares dependencies only; SSH listeners remain an explicit SYSOP choice.
 #
 # Usage (from a directory outside the DXSpider installation):
 #   perl dxspider-manager.pl          # Interactive production operations as root
@@ -25,7 +27,7 @@
 # Optional: --startup-timeout=N (seconds per readiness phase; default 120).
 #
 # DXSpider copyright: Dirk Koopman G1TLH.
-# DXSpider Manager: Kin EA3CV - version 2.0-rc34 - 2026-12-16.
+# DXSpider Manager: Kin EA3CV - version 2.0-rc35 - 2026-12-30.
 #
 
 
@@ -48,7 +50,7 @@ use POSIX qw(WNOHANG setsid);
 use Time::HiRes qw(sleep clock_gettime CLOCK_MONOTONIC alarm);
 use Errno qw(ENOENT);
 
-use constant VERSION => '2.0-rc34';
+use constant VERSION => '2.0-rc35';
 
 my $live_requested = 0;
 my $preview_requested = 0;
@@ -4285,11 +4287,62 @@ sub missing_runtime_modules {
     return @missing;
 }
 
+# DXSSH uses the native libssh.so.4 ABI through FFI::Platypus, not libssh2.
+# Check the actual Perl and dynamic loader, not merely installed package names.
+sub dxssh_ffi_ready {
+    my (@prefix) = @_;
+    my ($ok) = capture_status('timeout', '15', @prefix, $^X, '-e',
+        'require FFI::Platypus; FFI::Platypus->VERSION(2.00); require FFI::Platypus::Buffer; require FFI::Platypus::Memory;');
+    return $ok;
+}
+
+sub dxssh_runtime_check {
+    my (@prefix) = @_;
+    my $probe = <<'DXSSH_CHECK';
+use strict;
+use warnings;
+require FFI::Platypus;
+FFI::Platypus->VERSION(2.00);
+require FFI::Platypus::Buffer;
+require FFI::Platypus::Memory;
+require Mojolicious;
+no warnings 'once';
+my $ffi = FFI::Platypus->new(api=>2);
+$ffi->lib('libssh.so.4');
+my $v = $ffi->function('ssh_version', ['int'], 'string')->call(0)//'';
+my ($ma,$mi,$pa) = $v =~ /\A(\d+)\.(\d+)\.(\d+)/;
+die "DXSSH: requires libssh >= 0.10.6 (found $v)\n"
+    unless defined($pa) && ($ma>0 || $mi>10 || ($mi==10 && $pa>=6));
+die "DXSSH: libssh init failed\n" unless $ffi->function('ssh_init', [], 'int')->call()==0;
+print "libssh $v; Perl $^V; Mojolicious $Mojolicious::VERSION; FFI::Platypus $FFI::Platypus::VERSION\n";
+DXSSH_CHECK
+    my ($ok, $details) = capture_status('timeout', '15', @prefix, $^X, '-e', $probe);
+    print 'DXSSH runtime: ', ($ok ? $details : "NOT READY (libssh >= 0.10.6 and FFI::Platypus >= 2.00 required)\n");
+    return $ok;
+}
+
+# Existing older branches may not contain DXSSH. The dependency policy still
+# applies to clean installs and updates, but a gateway check needs that file.
+# Never execute downloaded or installation-owned Perl source as root.
+sub dxssh_gateway_check {
+    my ($tree, @prefix) = @_;
+    my $gateway = "$tree/perl/DXSSH/gateway.pl";
+    return 1 unless exists_path($gateway);
+    fail('unsafe DXSSH gateway') unless -f $gateway && !-l $gateway;
+    fail('DXSSH gateway check must run under the installation account')
+        if $> == 0 && !@prefix;
+    my ($ok, $details) = capture_status('timeout', '30', @prefix, $^X, $gateway, '--check');
+    print 'DXSSH gateway: ', ($ok ? $details : "NOT READY\n");
+    return $ok;
+}
+
 sub runtime_modules {
+    my ($need_ssh) = @_;
     my @missing = missing_runtime_modules(["-I$root/local", "-I$root/perl"], as_owner());
     print 'RUNTIME dependency inventory (Bash v0.6.22): ', (@missing?'MISSING '.join(',',
         @missing):'OK'), "\n";
-    return !@missing;
+    my $ssh_ok = !$need_ssh || dxssh_runtime_check(as_owner());
+    return !@missing && $ssh_ok;
 }
 
 # Fixture process adapter. Workers are actual independent writers. Signals are
@@ -5628,7 +5681,11 @@ sub activate {
     no_mounts($root);
     configure_tmp();
     capacity(0);
-    fail('required DXSpider runtime modules missing') if !$fixture && !runtime_modules();
+    my $need_ssh = ($j->{operation}//'update') eq 'update';
+    fail('required DXSpider runtime modules or DXSSH dependencies missing')
+        if !$fixture && !runtime_modules($need_ssh);
+    fail('candidate DXSSH gateway dependency check failed')
+        if !$fixture && $need_ssh && !dxssh_gateway_check("$tw/candidate", as_owner());
     if (($j->{operation}//'update') eq 'update' && (!$fixture || -f "$tw/candidate/perl/DXVars.pm.issue")) {
         my $plan=dxvars_plan($root,"$tw/candidate");
         fail('DXVars configuration changed after staging; prepare again') if $j->{dxvars_plan}
@@ -8445,20 +8502,21 @@ sub ui_execute_staged {
 }
 
 sub update_dependencies {
-    my ($need_zip)=@_;
+    my ($need_zip,$need_ssh)=@_;
     my $tools_ok = eval { tools_check(); zip_require() if $need_zip; 1 };
-    my $runtime_ok = eval { runtime_modules() };
+    my $runtime_ok = eval { runtime_modules($need_ssh) };
     return 1 if $tools_ok && $runtime_ok;
-    print "  Required tools or runtime modules are missing.\n";
+    print "  Required tools, runtime modules or DXSSH dependencies are missing or incompatible.\n";
     if (!LIVE_ENABLED) { print "  Preview cannot install host packages.\n"; return 0; }
     return 0 unless ui_yes('Install missing dependencies before proceeding?', 1);
     my (undef, $actions) = install_distro(optional_read('/etc/os-release'));
     my $state = manager_state_directory(1);
     my $scratch = "$state/dependencies-".substr(random_token(),0,24);
     mkdir($scratch,0700) or fail('create dependency workspace');
-    install_dependencies($actions, $scratch,$need_zip?1:0);
+    install_dependencies($actions, $scratch,$need_zip?1:0,$need_ssh,$need_ssh?[as_owner()]:[]);
     tools_check(); zip_require() if $need_zip;
-    fail('required runtime modules still missing under installation account') unless runtime_modules();
+    fail('required runtime modules or DXSSH dependencies still missing under installation account')
+        unless runtime_modules($need_ssh);
     return 1;
 }
 
@@ -8617,7 +8675,7 @@ sub ui_update_plan {
     return 0 unless defined $selected;
     $branch = $selected;
     $normalize_update = 1;
-    return 1 unless update_dependencies();
+    return 1 unless update_dependencies(0,1);
     my ($ok, $audit) = ui_step('Checking access and tools', sub {
         tools_check(); no_mounts($root);
         for my $d (@persistent) { fail("missing/unsafe $d") unless -d "$root/$d" && !-l "$root/$d"; }
@@ -9075,8 +9133,62 @@ sub install_create_accounts {
         new_account => scalar(grep {$_->[0] eq 'useradd'} @$commands)?1:0};
 }
 
+# Keep the SSH installation separate from the core package list: some of the
+# older distributions do not package a sufficiently recent FFI::Platypus.
+# A missing native Perl package must not prevent the documented CPAN fallback.
+sub install_dxssh_dependencies {
+    my ($actions, @prefix) = @_;
+    return 1 if dxssh_runtime_check(@prefix);
+    fail('DXSSH dependencies are mandatory; install libssh >= 0.10.6 and FFI::Platypus >= 2.00 manually')
+        unless defined($actions) && @$actions;
+    my (@refresh, @install, @query, $lib, $ffi, @build);
+    if (grep {$_ eq 'install_package_debian'} @$actions) {
+        @refresh = ('apt-get', 'update', '-y');
+        @install = ('apt-get', 'install', '-y');
+        $lib = 'libssh-4'; $ffi = 'libffi-platypus-perl';
+        @query = ('apt-cache', 'show', $ffi);
+        @build = qw(build-essential pkg-config libffi-dev cpanminus);
+    } elsif (grep {$_ eq 'install_package_CentOS_8' || $_ eq 'install_package_Rocky_9'} @$actions) {
+        @refresh = ('dnf', '-y', 'makecache', '--refresh');
+        @install = ('dnf', '-y', 'install');
+        $lib = 'libssh'; $ffi = 'perl-FFI-Platypus';
+        @query = ('dnf', '-q', 'list', '--available', $ffi);
+        @build = qw(gcc make perl-devel pkgconf-pkg-config libffi-devel perl-App-cpanminus);
+    } else {
+        fail('automatic DXSSH package installation is not configured for this distribution');
+    }
+    fail("missing package manager $install[0]") unless find_tool($install[0]);
+    ui_event('Installing required DXSSH dependencies');
+    run(@refresh);
+    run(@install, $lib);
+    if (!dxssh_ffi_ready(@prefix)) {
+        # Prefer a native package when available. Do not mask actual package
+        # installation failures (e.g. broken dpkg or a failed RPM transaction).
+        fail("missing package query tool $query[0]") unless find_tool($query[0]);
+        my ($available, $metadata) = capture_status(@query);
+        my $status = $?;
+        fail(command_failure_text($status, @query))
+            if $status == -1 || ($status & 127) || ($status >> 8) >= 128;
+        if ($available && $metadata =~ /\S/) {
+            run(@install, $ffi);
+        } else {
+            print "DXSSH: native package $ffi not available; using CPAN fallback\n";
+        }
+        if (!dxssh_ffi_ready(@prefix)) {
+            ui_event('Installing FFI::Platypus via CPAN (minimum version 2.00)');
+            run(@install, @build);
+            my $cpanm = find_tool('cpanm') or fail('missing cpanminus for DXSSH');
+            run($^X, $cpanm, 'FFI::Platypus');
+        }
+    }
+    fail('DXSSH dependencies still incompatible: libssh >= 0.10.6 and FFI::Platypus >= 2.00 required; use supported distribution packages')
+        unless dxssh_runtime_check(@prefix);
+    return 1;
+}
+
 sub install_dependencies {
-    my ($actions, $scratch,$need_zip) = @_;
+    my ($actions, $scratch,$need_zip,$need_ssh,$ssh_prefix) = @_;
+    $ssh_prefix ||= [];
     $need_zip=1 unless defined $need_zip;
     fail('dependency workspace must be private') unless -d $scratch && !-l $scratch
         && (stat($scratch))[4] == 0 && !((stat($scratch))[2]&0077);
@@ -9091,7 +9203,11 @@ sub install_dependencies {
         fail('missing runtime modules: '.join(',', @missing)) if @missing;
         1;
     };
-    if ($ready) { print "Existing dependencies verified; no package installation needed\n"; return 1; }
+    if ($ready) {
+        print "Existing core dependencies verified; no core package installation needed\n";
+        install_dxssh_dependencies($actions, @$ssh_prefix) if $need_ssh;
+        return 1;
+    }
     my $why = $@;
     print "Dependencies need attention: $why";
     fail('automatic package installation is not configured for this distribution; install the missing dependencies and retry')
@@ -9113,6 +9229,7 @@ sub install_dependencies {
     @missing = missing_runtime_modules([]);
     fail('DXSpider Perl modules still missing: '.join(',', @missing)) if @missing;
     tools_check(); zip_require() if $need_zip;
+    install_dxssh_dependencies($actions, @$ssh_prefix) if $need_ssh;
     return 1;
 }
 
@@ -9411,6 +9528,8 @@ sub install_publish_and_initialize {
     my $plan;
     my $ok = eval {
         $plan = install_publish_tree($cfg, $prepared, $account, '/spider');
+        fail('installed DXSSH gateway dependency check failed')
+            unless dxssh_gateway_check($root, install_account_prefix($account->{uid}, $account->{gid}));
         install_checkpoint($plan, 'DATABASE');
         install_fresh_db($root, $cfg);
         install_checkpoint($plan, 'DATABASE_READY');
@@ -9745,8 +9864,8 @@ sub install_execute {
     my ($mb, $mn) = capacity_margin(0, 0);
     capacity_check($mb, $mn, 1);
     ui_event('Installing and verifying required dependencies');
-    install_dependencies($actions, $scratch);
-    ui_event('[ OK ] Runtime dependencies verified');
+    install_dependencies($actions, $scratch,undef,1);
+    ui_event('[ OK ] Runtime and DXSSH dependencies verified');
     fail('custom branch not confirmed at primary source')
         if !standard_branch($cfg->{branch}) && !remote_head((source_urls())[0], $cfg->{branch});
     install_service_preflight($cfg);
@@ -9755,6 +9874,8 @@ sub install_execute {
     ui_event('[ OK ] SYSOP account and group ready');
     # Verify the actual account execution before downloading or publishing.
     run(install_account_prefix($account->{uid}, $account->{gid}), '/usr/bin/true');
+    fail('required DXSSH dependencies missing under new installation account')
+        unless dxssh_runtime_check(install_account_prefix($account->{uid}, $account->{gid}));
     if ($account->{new_account}) {
         install_set_account_password($cfg->{user});
     }
@@ -9887,7 +10008,7 @@ sub ui_install {
     }
     if (LIVE_ENABLED) {
         return 1 unless $managed;
-        print "\n  The manager will install required system packages and verify Perl modules, prepare the\n  SYSOP account, configure the node and initialize its database.\n";
+        print "\n  The manager will install required system packages (including DXSSH dependencies), verify\n  Perl modules, prepare the SYSOP account, configure the node and initialize its database.\n";
         print "  DXSpider will be enabled and started by systemd.\n" if $c{startup} eq 'systemd';
         print "  Manual startup will remain pending.\n" if $c{startup} eq 'manual';
         print "  DXWeb and DXWeb Admin are not installed by this operation.\n  Packages and accounts created during installation are retained on failure.\n";
@@ -10186,9 +10307,9 @@ sub compatibility_check {
             $report->('DEFERRED', 'Local changes', scalar(@tracked).' tracked entries require operator review') if @tracked;
             return 1;
         });
-        my $modules = eval {runtime_modules()};
-        $report->($modules ? 'PASS' : 'DEFERRED', 'DXSpider runtime modules under installation account',
-            $modules ? '' : 'missing modules must be installed before staging');
+        my $modules = eval {runtime_modules(1)};
+        $report->($modules ? 'PASS' : 'DEFERRED', 'DXSpider runtime and DXSSH dependencies under installation account',
+            $modules ? '' : 'missing or incompatible dependencies must be installed before updating');
         $backup = 0;
         $check->('Estimated space and inodes without additional backup', sub {
             my $c = ui_capacity(1); ui_capacity_table($c);
@@ -10242,7 +10363,7 @@ sub compatibility_check {
 
 sub usage {
     print <<'HELP';
-DXSpider Manager 2.0-rc34 — interactive install, update, backup and restore
+DXSpider Manager 2.0-rc35 — interactive install, update, backup and restore
   perl dxspider-manager.pl            Production menu; root and terminal required
   perl dxspider-manager.pl --preview  Preparation only (no service actions)
   perl dxspider-manager.pl --live     Explicit production mode (compatibility)
